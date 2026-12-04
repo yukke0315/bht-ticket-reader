@@ -1,0 +1,16 @@
+# 中継 (relay.py) の設定。relay.ini という名前で写して使う。relay.ini は秘密なので git に入れない。
+
+# 受付 API のベース URL
+upstream=https://robot-kiosk.rione.workers.dev
+
+# STAFF_TOKEN (サーバー側の server/.prod-tokens にある値)。チャットや文書には書かない
+token=
+
+# BHT の ticket.ini の reader_key= と同じ値 (24 文字以上の適当な文字列)
+reader_key=
+
+# 待ち受けるアドレスとポート。BHT の ticket.ini の server= はこの PC の IP とこのポート
+listen=0.0.0.0:8080
+
+# 本番への 1 回の要求の上限 (秒)。BHT の timeout_ms より短くする (開始は最大 4 回呼ぶので)
+timeout=3

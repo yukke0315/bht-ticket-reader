@@ -1,0 +1,22 @@
+# TicketReader.exe の設定。ticket.ini という名前で TicketReader.exe と同じフォルダーに置く。
+# key=value、# で始まる行はコメント。書かなかった項目は既定値。
+
+# 中継 (relay/relay.py) を動かす会場の PC。http のみ (BHT は本番の HTTPS を話せないため)
+server=http://192.168.0.241:8080
+
+# この端末を置くブース (A/B/C)。空にするとブースを見ない
+booth=A
+
+# 中継の relay.ini の reader_key= と同じ値
+reader_key=
+
+# 1 回の通信の上限 (ミリ秒)。中継は開始で本番を最大 5 回呼ぶので長めにする
+timeout_ms=8000
+
+# OK の結果画面から待機に戻るまで (ミリ秒、0 なら戻らない)
+result_ms=3000
+
+# キーの仮想キーコード (.NET の Keys の値)。実機のキーは probe.exe の DOWN vk=0x.. で確かめる
+#   やめる・戻る: 実機の ESC キー (0x1B) と BKSP キー (0x08)
+key_clear=0x1B
+key_back=0x08

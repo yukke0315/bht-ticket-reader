@@ -1,0 +1,23 @@
+*.exe
+*.o
+*.log
+__pycache__/
+app/bin/
+app/sim/bin/
+tests/shots/
+# 大きい外部ファイル (README の「準備」で取ってくる)
+sdk/bht-1281q/BHT-1200QU_OS_SDK_v116/
+tools/netcf35_extract/
+tests/ed25519/vectors.txt
+# 秘密 (端末の認証鍵と FTP のログイン)
+sdk/bht-1281q/BHTAgent/agent.ini
+sdk/bht-1281q/deploy/pub/agent.ini
+sdk/bht-1281q/deploy/ftp_login.txt
+relay/relay.ini
+# DENSO の SDK・マニュアル・DLL は再配布しない (各自 DENSO WAVE のサイトから取る)
+sdk/bht-1281q/BHT-1200QU_OS_SDK_v116.zip
+sdk/bht-1281q/*.pdf
+*.dll
+# 端末ごとの記録と生成物
+sdk/bht-1281q/BHTAgent/devices.json
+tests/qr_sheet.html
