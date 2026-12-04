@@ -7,6 +7,9 @@ server=http://192.168.0.241:8080
 # この端末を置くブース (A/B/C)。空にするとブースを見ない
 booth=A
 
+# 設定画面の「1 ブースを変える」で順に切り替えるブース
+booths=ABC
+
 # 中継の relay.ini の reader_key= と同じ値
 reader_key=
 

@@ -22,7 +22,7 @@ namespace TicketReader
             Text = "シミュレーター操作";
             FormBorderStyle = FormBorderStyle.FixedToolWindow;
             Font = new Font("Yu Gothic UI", 9F);
-            ClientSize = new Size(240, 330);
+            ClientSize = new Size(240, 340);
 
             Label l1 = new Label { Text = "QR の中身 (モックの起動時に出る RT1|… を貼る)", Location = new Point(10, 10), AutoSize = true };
             qr = new ComboBox { Location = new Point(10, 30), Width = 220 };
@@ -36,7 +36,7 @@ namespace TicketReader
 
             Label l2 = new Label { Text = "端末のキー", Location = new Point(10, 112), AutoSize = true };
             Controls.AddRange(new Control[] { l1, qr, read, l2 });
-            string[] keys = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "BKSP", "0", "↑↓", "ESC", "ENT" };
+            string[] keys = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "BKSP", "0", "ESC", "↑", "↓", "ENT" };
             for (int i = 0; i < keys.Length; i++)
             {
                 string k = keys[i];
@@ -44,7 +44,7 @@ namespace TicketReader
                 b.Click += delegate { device.SimKey(ToKey(k)); device.Activate(); };
                 Controls.Add(b);
             }
-            buzz = new Label { Location = new Point(10, 304), Size = new Size(220, 20) };
+            buzz = new Label { Location = new Point(10, 312), Size = new Size(220, 20) };
             Controls.Add(buzz);
         }
 
@@ -57,7 +57,9 @@ namespace TicketReader
                 case "CLR":
                 case "ESC": return Keys.Escape;
                 case "ENT": return Keys.Enter;
-                case "↑↓": return Keys.Down;
+                case "↑": return Keys.Up;
+                case "↑↓":
+                case "↓": return Keys.Down;
             }
             return (Keys)Enum.Parse(typeof(Keys), k.Length == 1 && char.IsDigit(k[0]) ? "D" + k : k, true);
         }

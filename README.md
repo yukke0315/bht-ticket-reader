@@ -20,7 +20,7 @@ BHT ──http (会場の Wi-Fi)──> 中継 relay.py (会場の PC) ──htt
 
 ## 構成
 ```
-app/src/MainForm.cs     画面と入力（待機・確認・結果）、ログ
+app/src/MainForm.cs     画面と入力（待機・確認・結果・呼び出し・待ち一覧・設定）、ログ
 app/src/Protocol.cs     画面に依存しない部分（レシート QR の解析、中継の応答の解析、文言、ticket.ini、時計）
 app/src/Http.cs         HTTP 要求（別スレッド、タイムアウト付き、X-Reader-Key）
 app/src/Device.cs       スキャナーとブザー（SDK の DNWA.BHTCL）
@@ -74,21 +74,27 @@ powershell -ExecutionPolicy Bypass -File app\build.ps1
 ## 画面と操作
 ログは exe と同じフォルダーの `ticket.log`（UTF-8、追記、読んだ QR と結果をすべて残す）。
 
-| 画面 | 色 | 操作 |
-|---|---|---|
-| 待機 | 白 | トリガーで QR を読む → 形式を確かめる → 中継に照会 |
-| 照会中・記録中 | 灰 | ESC・BKSP：やめる |
-| 確認 | 白（warn は上に黄色の帯） | 数字：人数（押した 1 桁がそのまま人数、1〜定員）、ENT：体験開始（warn は 2 回）、ESC・BKSP：やめる、別の QR を読む：そちらに切り替え |
-| 結果 | 緑＝開始 / 赤＝通せない・通信エラー | 緑: 少しして待機へ（QR を読めば次の券）。赤: ENT・ESC・BKSP で待機へ（消すまで次の QR は読まない）。通信エラーのときは ENT で同じ人数のまま再送 |
+画面の一番下に 3 つのソフトキー（ラベルと ▼）を描く。端末の物理キー **BKSP / SCAN（トリガー） / ENT** の真上に来る並びで、左の札＝BKSP、真ん中＝トリガー、右の札＝ENT。デザインは「BHT 整理券リーダー 画面デザイン」（claude.ai の artifact）。
+
+| 画面 | 色 | 左（BKSP） | 中（トリガー） | 右（ENT） | ほか |
+|---|---|---|---|---|---|
+| 待機 | 白 | 一覧 | 読む | 呼出 | 0：設定 |
+| 確認中・記録中など | 白（点が動く） | | | | ESC・BKSP：やめる |
+| 確認 | 白（warn は上に黄色の帯） | やめる | | 開始（warn は「それでも通す」） | 数字：人数（押した 1 桁がそのまま人数、1〜定員）。別の QR を読むとそちらに切り替え |
+| 結果 | 緑＝開始 / 赤＝通せない・通信エラー | 戻る | 次を読む | （開始の通信エラーなら「再送」） | 緑は少しして待機へ。赤のままでも次の QR を読める |
+| 呼び出し | 白 | 戻る | | 呼ぶ | 次の組（待ちの先頭）、待ち組数、体験中の番号 |
+| 待ち一覧 | 白 | 戻る | | 呼ぶ | ▲▼：選ぶ。呼出済みは赤い印 |
+| 設定 | 白 | 戻る | | | 1：ブースを変える（`booths=` の順、`ticket.ini` に書く）、9：アプリを終了 |
 
 - 端末だけで赤にするもの: レシートの QR でない、Web 予約の QR（`RKR:…`。発券機で整理券に替えてもらう）。
 - 確認画面には番号、ブースと時間枠（順番待ちなら「順番待ち」）、人数（子どもの人数）を出す。人数欄はサーバーの人数から始まる。変えて開始すると、中継が先に API の人数を変える（時間枠の残りが足りなければサーバーが断り、その文が赤の画面に出る）。
 - ブースで前の組が体験中なら、確認画面に「体験中の A-003 は終了になります」と出る。開始すると中継が前の組を「終了」にしてから開始する（API の start は体験中のブースでは失敗するため）。
 - 記録中に ESC でやめた場合は、記録されたかどうか分からないので `ticket.log` に WARNING を残す。もう一度読めば「使用済み」かどうかで分かる。
 - 通信の見張り: `HttpWebRequest` のタイムアウトが効かない場合に備えて、画面側でも `timeout_ms` + 1.5 秒で打ち切る。
-- 画面の右上隅をタップすると、確かめてから終了する。
-- 正しい券を読むと短く 1 回鳴る（体験開始と同じ音）。黄色と赤は長めに 3 回とバイブ。
-- キーは実機の表示どおり ESC（0x1B）と BKSP（0x08）。どちらも「やめる・戻る」。`ticket.ini` の `key_clear`・`key_back` で変えられる。
+- 画面の右上（時計）をタップしても設定を開く。
+- 呼ぶと緑ではなく紺の画面（呼び出しました）が出て、少しして待機へ戻る。呼出中の組をもう一度呼ぶと呼び直しになる。
+- 正しい券を読むと短く 1 回鳴る（体験開始・呼び出しと同じ音）。黄色と赤は長めに 3 回とバイブ。
+- キーは実機の表示どおり ESC（0x1B）と BKSP（0x08）。どちらも「やめる・戻る」（待機の BKSP だけは「一覧」）。`ticket.ini` の `key_clear`・`key_back` で変えられる。▲▼ は `Keys.Up`・`Keys.Down`（実機の値は probe.exe で確かめる）。
 
 ### 判定（中継がする）
 | 結果 | reason | 条件 |
@@ -109,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File app\build.ps1
 powershell -ExecutionPolicy Bypass -File app\build-sim.ps1
 python tests\run_sim.py
 ```
-`run_sim.py` は偽物の API を 127.0.0.1:18787（時刻は 14:00 に固定）、中継を 127.0.0.1:18080 で立て、シミュレーターにスクリプトで操作させて、偽物の API の状態とログを確かめる。14 項目: 人数を直して開始（定員超えの数字は効かない）、使用済み、赤のあいだは読まない、前の組が体験中（終了して開始）、体験済み、知らない券、予約の QR、形式の違う QR、別ブース、時間枠前を ESC でやめる、不在の券を戻して開始、未呼出、定員超えをサーバーが断る、本番が落ちたときの再送。画面の写真は `tests\shots\`、中継のログは `tests\shots\relay.log`。
+`run_sim.py` は偽物の API を 127.0.0.1:18787（時刻は 14:00 に固定）、中継を 127.0.0.1:18080 で立て、シミュレーターにスクリプトで操作させて、偽物の API の状態とログを確かめる。17 項目: 人数を直して開始（定員超えの数字は効かない）、使用済み、赤のままでも次を読める、前の組が体験中（終了して開始）、体験済み、知らない券、予約の QR、形式の違う QR、別ブース、時間枠前を ESC でやめる、不在の券を戻して開始、未呼出、定員超えをサーバーが断る、本番が落ちたときの再送、呼び出し画面で次の組を呼ぶ、待ち一覧で選んで呼ぶ、設定でブースを変える。画面の写真は `tests\shots\`、中継のログは `tests\shots\relay.log`。
 
 手で触るときは `app\sim\bin\TicketSim.exe` を起動する（同じフォルダーに `ticket.ini` を置く）。横の操作パネルに QR の中身を貼って「読む」、端末のキーを押す。
 
@@ -131,10 +137,17 @@ GET  /tickets/{publicKey}?booth=A      publicKey = レシートの QR の /t/ �
 POST /tickets/{publicKey}/start        本文: booth=A&people=2
   result=ok  number=A-001 booth=A people=2 started_at=… [dup=1]
   result=ng  reason=… [message=API の日本語のエラー文]
+GET  /booths/A/queue                    ブースの待ち一覧（呼び出し・待ち一覧の画面用）
+  result=ok booth=A status=running waiting=5 current=A-010
+  item=<id>,<番号>,<slot|queue>,<枠>,<人数>,<waiting|called>   (案内する順、最大 30 行)
+POST /booths/A/call                     本文: ticket=<id>（画面に出していた券）
+  result=ok number=A-015 kind=queue slot= people=2
+  result=ng reason=not_waiting（もう待ちにいない）| server [message=…]
 GET  /health                            中継と本番の死活（人が見る用）
 ```
 - 本番に届かないときは HTTP 502 と `message=`。BHT は通信エラーとして出し、開始なら ENT で再送できる。
 - **同じ券・同じ人数の start が 30 秒以内にもう一度来たら、ok（`dup=1`）を返す。** タイムアウト後の再送や ENT の二度押しで、成功したのに赤が出るのを防ぐ。
+- 呼び出しで中継が呼ぶ API: `POST /api/tickets/:id/action {"action":"call"}`（呼出中なら呼び直し）。
 - 開始で中継が呼ぶ API: 人数が違えば `POST /api/tickets/:id/action {"action":"people"}` → 不在なら `restore` → ブースが体験中なら `POST /api/booths/:id/action {"action":"end"}` → `{"action":"start","ticketId":…}`。
 
 ## probe.exe（実機調査用）
