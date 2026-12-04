@@ -4,7 +4,7 @@
 //         中継が受付 API (robot-kiosk) の状態から券を探し、使えるか・時間枠どおりかを返す。
 //   確認: 番号・ブース・時間枠と人数を出す (正しい券なら OK の音)。人数は数字キー 1 つで直す (1〜定員)。
 //         ENT で POST /tickets/{publicKey}/start。warn (時間外・未呼出・不在・前の組が体験中) は黄色で、ENT をもう一度。
-//   結果: 緑 = 体験開始 (少しして待機へ) / 赤 = 通せない・通信エラー。赤は ENT か ESC で消すまで次の券を読まない。
+//   結果: 緑 = 体験開始 (少しして待機へ) / 赤 = 通せない・通信エラー。赤は ENT か ESC で待機へ戻るが、赤のままでも次の券を読める。
 //         通信エラーは ENT で同じ人数のまま再送する
 //         (中継が 30 秒以内の同じ start を ok dup=1 で返すので二重にならない)。
 // スキャンはスキャナー API で受けるので、キー入力とは混ざらない。
@@ -170,13 +170,8 @@ namespace TicketReader
         private void OnScan(string data)
         {
             if (Busy) { Log.Write("scan ignored (busy)"); return; }
-            if (screen == Screen.Result && resColor == Red)
-            {
-                // 赤は係員が ENT か ESC で消してから次へ (見落としたまま次の券を通さないため)
-                Log.Write("scan ignored (red not acknowledged)");
-                device.Buzz(false);
-                return;
-            }
+            if (screen == Screen.Result && retry)
+                Log.Write("WARNING start of " + Number + " left unconfirmed (new scan)");
             if (screen == Screen.Confirm) Log.Write("confirm of " + Number + " abandoned by new scan");
 
             string s = ReceiptQr.Clean(data);

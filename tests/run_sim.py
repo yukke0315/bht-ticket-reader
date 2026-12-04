@@ -77,10 +77,9 @@ def main():
             # 1. 14:00 枠の A-002 (3 名): 5 は定員 (4) 超えで効かない、1 -> 2 と押すと 12 ではなく 2。2 名で開始
             f"scan {url['A-002']}", "idle", "expect Confirm", shot("02_confirm.png"),
             "key 5", "key 1", "key 2", "key ENT", "idle", "expect Result", shot("03_started.png"),
-            # 2. 同じ券をもう一度 -> 使用済み。赤のあいだは次の券を読まない (ENT で消してから)
+            # 2. 同じ券をもう一度 -> 使用済み。赤のままでも次の券を読める (ENT/ESC を押さなくてよい)
             f"scan {url['A-002']}", "idle", "expect Result", shot("04_used.png"),
-            f"scan {url['A-003']}", "idle", "expect Result", "key ENT", "expect Wait",
-            # 3. A-003: 前の組 (A-002) が体験中 -> 黄色。ENT 2 回で A-002 を終了して A-003 を開始
+            # 3. 赤のまま A-003: 前の組 (A-002) が体験中 -> 黄色。ENT 2 回で A-002 を終了して A-003 を開始
             f"scan {url['A-003']}", "idle", "expect Confirm", shot("05_busy.png"),
             "key ENT", "expect Confirm", "key ENT", "idle", "expect Result",
             # 4. 体験済みの A-008 -> 赤 (一覧に出ないが呼出状況ページはある)
@@ -118,7 +117,7 @@ def main():
         checks = [
             ("script expectations", rc == 0),
             ("A-002 started with 2 (5 ignored, 1->2 replaces), then ended", t["A-002"]["status"] == "done" and t["A-002"]["people"] == "2"),
-            ("scan ignored on red until ENT", "scan ignored (red not acknowledged)" in logtext),
+            ("scan accepted on red (A-003 read without ENT)", "scan ignored" not in logtext and "lookup A-003" in logtext),
             ("A-002 rescan -> used", "lookup A-002" in logtext and "-> Ng used" in logtext),
             ("A-003 warned busy, started, then ended", "Warn busy" in logtext and t["A-003"]["status"] == "done"),
             ("A-008 closed", "-> Ng closed" in logtext),
