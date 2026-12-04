@@ -4,10 +4,11 @@
 //
 // スクリプトの命令 (1 行 1 つ、# はコメント):
 //   scan <QR の中身>     トリガーを引いて読ませる
-//   key <名前>           端末のキー (1..9, 0, BS, CLR, ENT, ↑↓ や Keys の名前)
+//   key <名前>           端末のキー (1..9, 0, BKSP, ESC, ENT, ↑, ↓ や Keys の名前)
 //   idle                 通信が終わるまで待つ (最大 10 秒)
 //   wait <ミリ秒>
-//   expect <画面名>      Wait / Lookup / Confirm / Starting / Result でなければ失敗として数える
+//   expect <画面名>      Wait / Lookup / Confirm / Starting / Result / Fetch / Call / List / Calling / Settings
+//                        でなければ失敗として数える
 //   shot <ファイル.png>  端末の画面だけを保存する
 //   admin <URL>          偽の受付 API の管理 API を POST で叩く (例 admin http://127.0.0.1:18787/admin/fail?rate=1)
 //   clock <HH:MM>        端末の時計 (画面右上の表示) を今日のその時刻にずらす

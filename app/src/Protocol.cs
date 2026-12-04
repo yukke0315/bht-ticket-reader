@@ -27,6 +27,8 @@ namespace TicketReader
         public string StartedAt = "";   // 日本時間 2026-12-04T14:02:10
         public string Message = "";     // サーバーの日本語のエラー文
         public bool Dup;
+        public int Waiting = -1;        // 待ち一覧: 待っている組数
+        public List<QueueItem> Items = new List<QueueItem>();   // 待ち一覧: 案内する順
 
         public static ApiResult Parse(string body)
         {
@@ -57,17 +59,59 @@ namespace TicketReader
                     case "started_at": r.StartedAt = Clip(v, 20); break;
                     case "message": r.Message = Clip(v, 40); break;
                     case "dup": r.Dup = v == "1"; break;
+                    case "waiting": r.Waiting = Text.ToInt(v, 4); break;
+                    case "item":
+                        QueueItem q = QueueItem.Parse(v);
+                        if (q != null && r.Items.Count < 50) r.Items.Add(q);
+                        break;
                 }
             }
             return r;
         }
 
-        private static string Clip(string s, int n) { return s.Length > n ? s.Substring(0, n) : s; }
+        internal static string Clip(string s, int n) { return s.Length > n ? s.Substring(0, n) : s; }
 
         // "2026-11-03T14:02:10" -> "14:02"
         public string StartedTime
         {
             get { return StartedAt.Length >= 16 ? StartedAt.Substring(11, 5) : ""; }
+        }
+    }
+
+    // 待ち一覧の 1 行  item=<id>,<番号>,<slot|queue>,<枠>,<人数>,<waiting|called>
+    public class QueueItem
+    {
+        public int Id;
+        public string Code = "";
+        public string Kind = "";
+        public string Slot = "";
+        public int People = -1;
+        public string Status = "";
+
+        public static QueueItem Parse(string v)
+        {
+            string[] p = v.Split(',');
+            if (p.Length < 6) return null;
+            QueueItem q = new QueueItem();
+            q.Id = Text.ToInt(p[0], 9);
+            if (q.Id < 0 || p[1].Length == 0) return null;
+            q.Code = ApiResult.Clip(p[1], 8);
+            q.Kind = ApiResult.Clip(p[2], 8);
+            q.Slot = ApiResult.Clip(p[3], 5);
+            q.People = Text.ToCount(p[4]);
+            q.Status = ApiResult.Clip(p[5], 12);
+            return q;
+        }
+
+        public bool Called { get { return Status == "called"; } }
+
+        // "10:30 の枠" / "順番待ち"
+        public string Where { get { return Kind == "slot" && Slot.Length > 0 ? Slot + " の枠" : "順番待ち"; } }
+
+        // 一覧の 2 列目: "10:30  2名" / "待ち  2名"
+        public string Detail
+        {
+            get { return (Kind == "slot" && Slot.Length > 0 ? Slot : "待ち") + "  " + (People >= 1 ? People + "名" : ""); }
         }
     }
 
@@ -116,6 +160,13 @@ namespace TicketReader
             return int.Parse(s, CultureInfo.InvariantCulture);
         }
 
+        // 0 以上の整数 (最大 digits 桁)。違えば -1
+        public static int ToInt(string s, int digits)
+        {
+            if (s.Length == 0 || s.Length > digits) return -1;
+            foreach (char c in s) if (c < '0' || c > '9') return -1;
+            return int.Parse(s, CultureInfo.InvariantCulture);
+        }
     }
 
     // 時計 (画面の右上に出すだけ。時間枠の判定はサーバーの時刻で中継がする)。シミュレーターではずらせる
@@ -132,20 +183,22 @@ namespace TicketReader
             switch (reason)
             {
                 case "not_found": return "今日の整理券にありません";
-                case "used": return "使用済みの整理券";
-                case "closed": return "体験済みか取消の整理券";
+                case "used": return "使用済みの券";
+                case "closed": return "体験済みか取消の券";
                 case "bad_qr": return "整理券のQRではありません";
                 case "reservation": return "予約のQRです";
                 case "bad_count": return "人数が正しくありません";
-                case "other_booth": return "別のブースの整理券";
+                case "other_booth": return "別のブースの券";
                 case "booth_stopped": return "ブースが停止中です";
                 case "server": return "サーバーで断られました";
                 case "auth": return "中継の鍵が合いません";
                 case "early": return "まだ時間枠の前です";
                 case "late": return "時間枠を過ぎています";
-                case "not_called": return "まだ呼び出していない番号";
-                case "absent": return "不在にした番号";
+                case "not_called": return "まだ呼んでいない";
+                case "absent": return "不在にした券";
                 case "busy": return "前の組が体験中です";
+                case "not_waiting": return "もう待ちにいません";
+                case "no_booth": return "ブースが決まっていません";
             }
             return reason.Length > 0 ? reason : "不明な応答";
         }
@@ -161,6 +214,7 @@ namespace TicketReader
         public int ResultMs = 3000;         // OK の結果画面から待機に戻るまで (0 なら戻らない)
         public int KeyClear = 0x1B;         // やめる・戻る (Keys.Escape)。実機の ESC キー
         public int KeyBack = 0x08;          // これも「やめる・戻る」(Keys.Back)。実機の BKSP キー
+        public string Booths = "ABC";       // 設定画面の「ブースを変える」で順に切り替えるブース
         public List<string> Errors = new List<string>();
 
         public static Config Load(string path)
@@ -207,8 +261,45 @@ namespace TicketReader
                 case "result_ms": if (!Num(v, out n)) return false; ResultMs = n; return true;
                 case "key_clear": if (!Num(v, out n) || n < 1 || n > 255) return false; KeyClear = n; return true;
                 case "key_back": if (!Num(v, out n) || n < 1 || n > 255) return false; KeyBack = n; return true;
+                case "booths":
+                    v = v.Replace(",", "").Replace(" ", "");
+                    if (v.Length == 0 || v.Length > 26) return false;
+                    foreach (char c in v) if (c < 'A' || c > 'Z') return false;
+                    Booths = v;
+                    return true;
             }
             return true;   // 知らないキーは無視 (新しい版の ini を古い exe で読んでも動くように)
+        }
+
+        // ini の key= の行を書き換える (なければ足す)。ほかの行とコメントはそのまま残す
+        public static bool SaveValue(string path, string key, string value)
+        {
+            try
+            {
+                List<string> lines = new List<string>();
+                if (File.Exists(path))
+                    using (StreamReader r = new StreamReader(path, Encoding.UTF8, true))
+                    {
+                        string line;
+                        while ((line = r.ReadLine()) != null) lines.Add(line);
+                    }
+                bool done = false;
+                for (int i = 0; i < lines.Count && !done; i++)
+                {
+                    string t = lines[i].Trim();
+                    int eq = t.IndexOf('=');
+                    if (eq > 0 && t[0] != '#' && t[0] != ';' && t.Substring(0, eq).Trim() == key)
+                    {
+                        lines[i] = key + "=" + value;
+                        done = true;
+                    }
+                }
+                if (!done) lines.Add(key + "=" + value);
+                using (StreamWriter w = new StreamWriter(path, false, new UTF8Encoding(false)))
+                    foreach (string l in lines) w.WriteLine(l);
+                return true;
+            }
+            catch (Exception) { return false; }
         }
 
         // 10 進か 0x で始まる 16 進
