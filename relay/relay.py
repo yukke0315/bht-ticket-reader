@@ -16,12 +16,14 @@ BHT 向けの API (応答は key=value の行、UTF-8。業務上の結果はす
   people=3  children=1  capacity=4 (1 組の上限)  current=A-003 (ブースで体験中の番号)  started_at=2026-12-04T14:02:10 (日本時間)
   message=<サーバーの日本語のエラー文>  dup=1 (30 秒以内の同じ開始の再送)
   ng:   not_found  used  closed (体験済みか取消)  other_booth  booth_stopped  server (message あり)  auth
-  warn: absent  not_called  early  late  busy (前の組が体験中。開始すると前の組を終了する)
+  warn: absent  not_called  early  late  busy (全部の台が体験中。開始すると、いちばん早く始めた組を終了する)
+  lanes=2 (同時体験数)  running=A-002,A-003 (体験中の番号、台の順)
   本番に届かないときは HTTP 502 (BHT は通信エラーとして扱い、開始なら ENT で再送できる)
 
 開始の手順 (本番の API を順に呼ぶ):
-  人数が違えば tickets/:id/action people -> 不在なら restore -> ブースが体験中なら booths/:id/action end
-  -> booths/:id/action start (ticketId)
+  人数が違えば tickets/:id/action people -> 不在なら restore
+  -> 全部の台が体験中なら booths/:id/action end (ticketId = いちばん早く始めた組)
+  -> booths/:id/action start (ticketId)。空いている台があれば誰も終えずに始める (同時体験数、2026-12-04 の API 変更)
 
   python relay/relay.py                 relay.ini を読む (relay.ini.sample を写して書く)
   python relay/relay.py --ini other.ini
@@ -145,6 +147,20 @@ class Relay:
 
     # ---- 状態から券を探す ----
     @staticmethod
+    def running(b):
+        """体験中の組 (台の順)。running の無い古い API なら current の 1 組"""
+        if not b:
+            return []
+        if "running" in b:
+            return [r["ticket"] for r in b.get("running") or [] if r.get("ticket")]
+        return [b["current"]] if b.get("current") else []
+
+    @staticmethod
+    def full(b):
+        """全部の台が体験中か (同時体験数 lanes、無ければ 1)"""
+        return len(Relay.running(b)) >= int((b or {}).get("lanes") or 1)
+
+    @staticmethod
     def find(st, key):
         for t in st.get("waiting", []):
             if t.get("publicKey") == key:
@@ -153,9 +169,9 @@ class Relay:
             if t.get("publicKey") == key:
                 return t, None
         for b in st.get("booths", []):
-            cur = b.get("current")
-            if cur and cur.get("publicKey") == key:
-                return cur, b
+            for t in Relay.running(b):
+                if t.get("publicKey") == key:
+                    return t, b
         return None, None
 
     @staticmethod
@@ -163,11 +179,20 @@ class Relay:
         return next((b for b in st.get("booths", []) if b.get("id") == bid), None)
 
     def info(self, t, b, st):
-        cur = (b or {}).get("current")
+        # current は開始すると終える組 (全部の台が埋まっているときだけ。いちばん早く始めた組 = booths[].current)
+        cur = (b or {}).get("current") if self.full(b) else None
         return dict(number=t["code"], booth=t["boothId"], kind=t["type"], slot=t.get("slotTime") or "",
                     people=t["people"], children=t.get("children", 0),
                     capacity=st.get("config", {}).get("capacity", ""),
-                    current=cur["code"] if cur and cur["id"] != t["id"] else "")
+                    current=cur["code"] if cur and cur["id"] != t["id"] else "",
+                    lanes=(b or {}).get("lanes") or "",
+                    running=",".join(x["code"] for x in self.running(b)),
+                    running_lanes=",".join("%d:%s" % (r.get("lane") or i + 1, r["ticket"]["code"])
+                                           for i, r in enumerate((b or {}).get("running") or []) if r.get("ticket"))
+                                  if (b or {}).get("running") is not None
+                                  else ("1:" + b["current"]["code"] if b and b.get("current") else ""),
+                    id=t["id"],   # 不在の券を戻すとき (restore) に使う
+                    absent_at=jst_time(t.get("absentAt"))[11:16] if t.get("status") == "absent" else "")
 
     def judge(self, st, key, booth_id):
         """(result, reason, fields, ticket)"""
@@ -202,7 +227,7 @@ class Relay:
                 reason = "early"
             elif now >= slot + int(st.get("config", {}).get("slotMinutes", 15)):
                 reason = "late"
-        if reason is None and b.get("status") == "running":
+        if reason is None and self.full(b):
             reason = "busy"
         return ("warn" if reason else "ok"), reason or "", fields, t
 
@@ -228,8 +253,8 @@ class Relay:
                 if t.get("status") == "absent":
                     self.kiosk.json("POST", "/api/tickets/%d/action" % t["id"], {"action": "restore"})
                 b = self.booth(st, bid)
-                if b and b.get("status") == "running":
-                    self.kiosk.json("POST", "/api/booths/%s/action" % bid, {"action": "end"})
+                if b and self.full(b) and b.get("current"):
+                    self.kiosk.json("POST", "/api/booths/%s/action" % bid, {"action": "end", "ticketId": b["current"]["id"]})
                 self.kiosk.json("POST", "/api/booths/%s/action" % bid, {"action": "start", "ticketId": t["id"]})
             except ApiError as e:
                 return kv(result="ng", reason="server", message=e.message, **fields)

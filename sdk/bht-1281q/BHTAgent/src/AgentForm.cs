@@ -20,16 +20,29 @@ namespace BhtAgent
 
         readonly Agent agent;
         bool closingByAgent;
+        public bool StartHidden;
 
         Panel header, band, addrBox, info, buttons;
         Label title, chip, bandMain, bandSub, addrCaption, addrValue, opsCaption;
         Label[] infoKeys = new Label[3], infoVals = new Label[3];
         ListBox ops;
+        // 初期設定 (鍵がないとき): ① Wi-Fi ② ペアリングの番号
+        Panel setupBox;
+        Label wifiCaption, wifiValue, pairCaption, codeValue, pairHint;
         Button hideBtn, stopBtn;
 
         public AgentForm(Agent a)
         {
             agent = a;
+            // Application.Run は画面を必ず出すので、出た直後に隠す。前にいたアプリ (整理券アプリなど) が前に戻る
+            Timer hideOnce = new Timer();
+            hideOnce.Interval = 1;
+            hideOnce.Tick += delegate
+            {
+                hideOnce.Enabled = false;
+                if (StartHidden) { StartHidden = false; Hide(); Agent.Log("画面を隠して起動しました"); }
+            };
+            hideOnce.Enabled = true;
             Text = "BHT リモート";
             BackColor = Back;
             FormBorderStyle = FormBorderStyle.None;
@@ -53,6 +66,13 @@ namespace BhtAgent
                 infoKeys[i].BackColor = KeyBg;
                 infoVals[i] = Lbl(info, "", Ink, false);
             }
+            setupBox = Box(Color.White);
+            wifiCaption = Lbl(setupBox, "セットアップ用 QR をスキャン", Ink, true);
+            wifiValue = Lbl(setupBox, "", Ink, false);
+            pairCaption = Lbl(setupBox, "QR がないとき: PC で bhtctl.py pair を実行して、この番号を入力", Ink, true);
+            codeValue = Lbl(setupBox, "", Navy, true);
+            codeValue.TextAlign = ContentAlignment.TopCenter;
+            pairHint = Lbl(setupBox, "", Ink, false);
             opsCaption = Lbl(this, "受け付けた操作", Ink, true);
             ops = new ListBox();
             Controls.Add(ops);
@@ -135,6 +155,15 @@ namespace BhtAgent
             y += rh * 3 + 2 + u;
 
             int btnH = (int)(36 * s);
+            // 初期設定の枠は、情報の表と操作の一覧の場所に重ねる
+            int sy = y - (rh * 3 + 2 + u);
+            Place(setupBox, u, sy, W - u * 2, H - btnH - u * 2 - sy, 10);
+            int iw = W - u * 4;
+            Place(wifiCaption, u, (int)(4 * s), iw, (int)(16 * s), 11);
+            Place(wifiValue, u, (int)(21 * s), iw, (int)(30 * s), 10);
+            Place(pairCaption, u, (int)(56 * s), iw, (int)(30 * s), 10);
+            Place(codeValue, 0, (int)(88 * s), W - u * 2, (int)(42 * s), 30);
+            Place(pairHint, u, (int)(132 * s), iw, (int)(30 * s), 9);
             Place(opsCaption, u, y, W - u * 2, (int)(16 * s), 10);
             y += (int)(17 * s);
             int listBottom = H - btnH - u * 2;
@@ -148,6 +177,22 @@ namespace BhtAgent
 
         void Refresh2(object sender, EventArgs e)
         {
+            Setup su = agent.Setup;
+            setupBox.Visible = su != null;
+            info.Visible = ops.Visible = opsCaption.Visible = su == null;
+            if (su != null)
+            {
+                band.BackColor = bandMain.BackColor = bandSub.BackColor = Color.White;
+                bandMain.Text = "初期設定";
+                bandSub.Text = "Wi-Fi とペアリング";
+                addrValue.Text = Agent.HasNetwork() ? string.Join(" / ", Agent.Addresses()) : "Wi-Fi につながっていません";
+                wifiValue.Text = su.WifiState;
+                string c = su.Code;
+                codeValue.Text = c.Length == 6 ? c.Substring(0, 3) + " " + c.Substring(3) : "……";
+                pairHint.Text = c.Length == 6 ? "番号は他の人に見せないでください" : "番号を作っています";
+                if (setupBox.Visible) setupBox.BringToFront();
+                return;
+            }
             bool connected = agent.Status == "接続中";
             band.BackColor = bandMain.BackColor = bandSub.BackColor = connected ? Cyan : Color.White;
             bandMain.Text = agent.Status;

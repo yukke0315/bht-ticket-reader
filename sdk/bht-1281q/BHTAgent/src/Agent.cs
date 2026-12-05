@@ -6,6 +6,8 @@
 //   要求      PC → 端末 : "<コマンド> <バイト数>\n" + 中身
 //   応答      端末 → PC : "OK <バイト数>\n" + 中身  /  "ERR <バイト数>\n" + 理由(UTF-8)
 //   文字の引数は UTF-8 でタブ区切り。put は「パス + \0 + ファイルの中身」。
+// 鍵 (agent.ini) がまだない端末は初期設定 (Setup.cs) になり、あいさつが "BHTAGENT 1 <乱数> PAIR" になる。
+//   このときは AUTH なしで pairkey (公開鍵をもらう) と pair (暗号にした「番号 \t 鍵」を送る) だけを受け付ける。
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -21,13 +23,16 @@ namespace BhtAgent
 {
     class Agent
     {
-        public const string Version = "1.0.1";
+        public const string Version = "1.2.1";
         public const int Port = 5050;
 
         public static string Dir;          // exe のあるフォルダ
         public static string ExePath;
 
         public string Key = "";
+        public bool Paired { get { return Key.Length >= 8; } }
+        public Setup Setup;                 // 初期設定中 (鍵がない) のとき
+        public EventHandler OnUi;           // 画面のスレッドで動かす (スキャナーは画面のスレッドで開く)
         public string LastPc = "（まだ接続なし）";
         public bool StartupEnabled;
 
@@ -51,20 +56,28 @@ namespace BhtAgent
         // ---------------------------------------------------------------- 起動と設定
         public void LoadConfig()
         {
+            if (Clock == null) Clock = new Clock(this);
+            // agent.ini (鍵) がなければ初期設定から始める (PC とペアリングして鍵を受け取る)
             string ini = Path.Combine(Dir, "agent.ini");
-            if (!File.Exists(ini)) throw new Exception("agent.ini がありません: " + ini);
-            using (StreamReader r = new StreamReader(ini, Encoding.UTF8))
+            if (File.Exists(ini))
             {
-                string line;
-                while ((line = r.ReadLine()) != null)
+                using (StreamReader r = new StreamReader(ini, Encoding.UTF8))
                 {
-                    int eq = line.IndexOf('=');
-                    if (eq < 0) continue;
-                    string k = line.Substring(0, eq).Trim(), v = line.Substring(eq + 1).Trim();
-                    if (k == "key") Key = v;
+                    string line;
+                    while ((line = r.ReadLine()) != null)
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq < 0) continue;
+                        string k = line.Substring(0, eq).Trim(), v = line.Substring(eq + 1).Trim();
+                        if (k == "key") Key = v;
+                        else if (k == "time_sync") Clock.Enabled = v != "0";
+                        else if (k == "time_server") Clock.Servers = v.Length > 0 ? v.Split(',') : new string[0];
+                        else if (k == "time_url") Clock.Url = v;
+                        else if (k == "time_zone") Clock.ZoneHours = double.Parse(v, System.Globalization.CultureInfo.InvariantCulture);
+                    }
                 }
+                if (!Paired) { Log("agent.ini の key が短すぎるので、初期設定から始めます"); Key = ""; }
             }
-            if (Key.Length < 8) throw new Exception("agent.ini の key が短すぎます");
 
             // 端末ごとの固定 ID（3 台ともホスト名が同じなので、これで見分ける）
             string idFile = Path.Combine(Dir, "agent.id");
@@ -77,6 +90,7 @@ namespace BhtAgent
         }
 
         public string Id = "";
+        public Clock Clock;
 
         // \Flash\Startup にショートカットを置き、リセット後も自動で立ち上がるようにする
         public void InstallStartup()
@@ -96,13 +110,61 @@ namespace BhtAgent
             catch (Exception e) { Log("自動起動の登録に失敗: " + e.Message); }
         }
 
+        bool started;
+
         public void Start()
         {
+            if (started) return;
+            started = true;
             Thread t = new Thread(new ThreadStart(AcceptLoop)); t.IsBackground = true; t.Start();
             Thread u = new Thread(new ThreadStart(DiscoveryLoop)); u.IsBackground = true; u.Start();
             Thread k = new Thread(new ThreadStart(AwakeLoop)); k.IsBackground = true; k.Start();
-            Log("起動 v" + Version + " " + string.Join(", ", Addresses()) + ":" + Port);
+            Log("起動 v" + Version + " " + string.Join(", ", Addresses()) + ":" + Port + (Paired ? "" : " (初期設定)"));
+            if (!Paired) BeginSetup();
+            else try { Wifi.Open(); } catch (Exception e) { Log("Wi-Fi を開けません (DNWA の DLL がない?): " + e.Message); }   // 初期設定中は Setup が開く
+            Clock.Start();
         }
+
+        // ---------------------------------------------------------------- 初期設定 (Setup.cs)
+        public void BeginSetup()
+        {
+            lock (this) { if (Setup != null) return; Setup = new Setup(this); Status = "初期設定"; }
+            Setup s = Setup;
+            EventHandler go = delegate { s.Begin(); };
+            if (OnUi != null) OnUi(go, EventArgs.Empty); else go(this, EventArgs.Empty);
+            Fire();
+        }
+
+        // ペアリングで鍵を受け取った: agent.ini に書き、普通の待ち受けにする
+        public void SaveKey(string key)
+        {
+            WriteBytes(Path.Combine(Dir, "agent.ini"), Encoding.UTF8.GetBytes("key=" + key + "\r\n"));
+            Setup s;
+            lock (this) { Key = key; s = Setup; Setup = null; Status = sessions > 0 ? "接続中" : "待受中"; }
+            if (s != null)
+            {
+                EventHandler stop = delegate { s.End(); };
+                if (OnUi != null) OnUi(stop, EventArgs.Empty); else stop(this, EventArgs.Empty);
+            }
+            Fire();
+        }
+
+        // 鍵を捨てて初期設定に戻る (PC の unpair。agent.ini は agent.ini.old に残す)
+        public void Forget()
+        {
+            string ini = Path.Combine(Dir, "agent.ini");
+            try
+            {
+                string old = ini + ".old";
+                if (File.Exists(old)) File.Delete(old);
+                if (File.Exists(ini)) File.Move(ini, old);
+            }
+            catch (Exception e) { Log("agent.ini を退避できません: " + e.Message); }
+            lock (this) { Key = ""; }
+            BeginSetup();
+        }
+
+        public void Changed2() { Fire(); }
 
         public void Stop()
         {
@@ -122,6 +184,14 @@ namespace BhtAgent
             catch { }
             if (list.Count == 0) list.Add("（アドレスなし）");
             return list.ToArray();
+        }
+
+        // DHCP でアドレスをもらえているか (169.254 は自分で付けたアドレスなので数えない)
+        public static bool HasNetwork()
+        {
+            foreach (string a in Addresses())
+                if (a.Length > 0 && char.IsDigit(a[0]) && !a.StartsWith("169.254.")) return true;
+            return false;
         }
 
         // クレードルに載っている間はスタンバイに入らないようにして、いつでも接続できるようにする
@@ -184,7 +254,7 @@ namespace BhtAgent
                         int n = s.ReceiveFrom(buf, ref from);
                         if (Encoding.ASCII.GetString(buf, 0, n).StartsWith("BHTAGENT?"))
                         {
-                            byte[] reply = Encoding.UTF8.GetBytes("BHTAGENT " + Dns.GetHostName() + " " + Version + " " + Id);
+                            byte[] reply = Encoding.UTF8.GetBytes("BHTAGENT " + Dns.GetHostName() + " " + Version + " " + Id + (Paired ? "" : " PAIR"));
                             s.SendTo(reply, from);
                         }
                     }
@@ -206,7 +276,7 @@ namespace BhtAgent
 
         public void SessionEnded()
         {
-            lock (this) { sessions--; if (sessions <= 0) { sessions = 0; Status = "待受中"; } }
+            lock (this) { sessions--; if (sessions <= 0) { sessions = 0; Status = Paired ? "待受中" : "初期設定"; } }
             Fire();
         }
 
@@ -296,6 +366,7 @@ namespace BhtAgent
                 net = client.GetStream();
                 try { pc = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString(); } catch { }
                 string nonce = Guid.NewGuid().ToString("N");
+                if (!agent.Paired) { PairSession(nonce); return; }
                 WriteLine("BHTAGENT 1 " + nonce);
                 string auth = ReadLine();
                 if (auth == null || auth != "AUTH " + Agent.Sha1Hex(agent.Key + nonce))
@@ -337,6 +408,35 @@ namespace BhtAgent
             {
                 try { client.Close(); } catch { }
                 if (authed) agent.SessionEnded();
+            }
+        }
+
+        // 鍵がない端末: pairkey と pair だけを受け付ける
+        void PairSession(string nonce)
+        {
+            WriteLine("BHTAGENT 1 " + nonce + " PAIR");
+            while (true)
+            {
+                string head = ReadLine();
+                if (head == null) return;
+                int sp = head.LastIndexOf(' ');
+                if (sp <= 0) { Reply(false, Encoding.UTF8.GetBytes("要求の形が違います")); return; }
+                string cmd = head.Substring(0, sp);
+                byte[] body = ReadExact(int.Parse(head.Substring(sp + 1)));
+                Setup s = agent.Setup;
+                try
+                {
+                    if (s == null) throw new Exception("もうペアリングしています。bhtctl.py scan で探してください");
+                    if (cmd == "pairkey") { Reply(true, s.PublicKey()); continue; }
+                    if (cmd == "pair")
+                    {
+                        s.Pair(body, pc);
+                        Reply(true, Encoding.UTF8.GetBytes(agent.Id + "\t" + Dns.GetHostName() + "\t" + Agent.Version));
+                        return;
+                    }
+                    throw new Exception("ペアリングしていません。PC で bhtctl.py pair を実行してください");
+                }
+                catch (Exception e) { Reply(false, Encoding.UTF8.GetBytes(e.Message)); }
             }
         }
 
@@ -566,6 +666,12 @@ namespace BhtAgent
                     exitAfter = true;
                     return Text("ok");
                 }
+
+                case "unpair":
+                    // 鍵を捨てて初期設定に戻る (この接続のあとは、bhtctl.py pair でペアリングし直す)
+                    agent.Note("ペアリングを解除");
+                    new Thread(new ThreadStart(delegate { Thread.Sleep(500); agent.Forget(); })).Start();
+                    return Text("ok");
 
                 case "quit":
                     agent.Note("PC から停止");
