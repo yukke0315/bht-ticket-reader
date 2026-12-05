@@ -124,7 +124,7 @@ python3 tests/direct_check.py     # 直接呼ぶ部分が中継と同じ答え�
 - **整理券を印刷させる**（直接のときだけ、2026-12-05 の API 変更）: 呼び出し画面（待ち一覧で組を選んで ENT、または待機画面の ENT で次の組）に「0 整理券を印刷」を出す。0 か指で押すと受付端末（T2s）に印刷を頼む（`tickets/:id/action print`。見た目は受付で発券したときと同じ）。頼んだあとは `print-jobs/:id` を 1.5 秒ごとに見て「印刷待ち」（受付端末が受け取るのを待つ）→「印刷中」→ 緑の「印刷しました」（どの端末で印刷したか）になる。ふつうは 2〜4 秒。プリンタのエラーは赤の「印刷できませんでした」（理由つき）、受付端末が 2 分受け取らなければ赤の「印刷されませんでした」（あとから出ることはない）。取り消した整理券は API が断る。印刷させる端末は ticket.ini の `print_terminal=`（空ならどの受付端末でもよい）。待っている間に「閉じる」（ESC）で戻っても、頼んだ印刷は取り消されない。頼んだ応答が届かなかったとき（頼めたか分からない）は、2 枚出ないように自分では頼み直さず、受付端末で確かめてもらう。
 - **不在の組を戻す**（直接のときだけ、2026-12-05 の API 変更）: 待ち一覧の下に不在の組を最近不在にした順に出す（不在にした時刻つき）。不在の組を選ぶと右のキーが「戻す」になり、ENT で戻し方を選ぶ画面へ進む。**1：すぐ呼ぶ**（呼び出し済みにして呼出表示に出す）、**2：待ちの先頭へ**、**3：待ちの最後へ**。数字キーかボタンを指で押す。`tickets/:id/action restore` に `position` を `call` / `front` / `back` で付ける。もう不在でなければ（ほかで戻した・取消など）戻さずにそう出す。**不在の券を読んだときも**同じ画面になる（本人が目の前にいるので 1 は「いま開始する」）。1 で人数の確認へ進み、ENT で元の順番に戻してから開始する（全部の台が埋まっていれば黄色の「体験中」で確かめる）。2・3 は開始せずに待ちの先頭・最後へ戻す。照会の応答には券の `id` と不在にした時刻 `absent_at` を足した（中継も同じ）。
 - **自動起動**: 起動すると `\Flash\Startup\TicketReader.lnk` を置くので、リセット後も自動で立ち上がる。二重には起動しない。起動して 60 秒の間は、ほかのアプリ（自動起動の BHTAgent の画面など）が手前に出たら前に戻る。スキャナーを DENSO の `kbifCE.exe`（読んだ内容をキー入力に流す常駐ツール）が使っていたら止めて開き直し、開けないときは 3 秒ごとに開き直す。
-- 画面いっぱいに出し、タスクバーは隠す。**F4 を 5 回続けて押す**（`key_settings`、押す間は 1.5 秒以内）と設定画面になり、タスクバーも出る。設定画面では 1 でブースを A→B→C と切り替え（`ticket.ini` に保存）、9 を 2 回でアプリを終了（タスクバーは戻る）、ESC か ENT で戻る（タスクバーはまた隠れる）。使っていないキーを押すと `ticket.log` に `key 0x..` と残るので、F4 が別のコードで届く端末ではその値を `key_settings` に書く。
+- 画面いっぱいに出し、タスクバーは隠す。**F4 を 5 回続けて押す**（`key_settings`、押す間は 1.5 秒以内）と設定画面になり、タスクバーも出る。設定画面では 1 でブースを `ticket.ini` の `booths=` の順（既定 A→B→C）に切り替え（`booth=` を保存）、9 を 2 回でアプリを終了（タスクバーは戻る）、ESC か ENT で戻る（タスクバーはまた隠れる）。使っていないキーを押すと `ticket.log` に `key 0x..` と残るので、F4 が別のコードで届く端末ではその値を `key_settings` に書く。
 - キーは実機の表示どおり ESC（0x1B）と BKSP（0x08）。どちらも「やめる・戻る」。`ticket.ini` の `key_clear`・`key_back` で変えられる。
 
 ### 判定（中継がする）
@@ -174,11 +174,18 @@ GET  /tickets/{publicKey}?booth=A      publicKey = レシートの QR の /t/ �
 POST /tickets/{publicKey}/start        本文: booth=A&people=2
   result=ok  number=A-001 booth=A people=2 started_at=… [dup=1]
   result=ng  reason=… [message=API の日本語のエラー文]
+GET  /booths/A/queue                    ブースの待ち一覧（呼び出し・待ち一覧の画面用）
+  result=ok booth=A status=running waiting=5 current=A-010
+  item=<id>,<番号>,<slot|queue>,<枠>,<人数>,<waiting|called>   (案内する順、最大 30 行)
+POST /booths/A/call                     本文: ticket=<id>（画面に出していた券）
+  result=ok number=A-015 kind=queue slot= people=2
+  result=ng reason=not_waiting（もう待ちにいない）| server [message=…]
 GET  /health                            中継と本番の死活（人が見る用）
 ```
 - 本番に届かないときは HTTP 502 と `message=`。BHT は通信エラーとして出し、開始なら ENT で再送できる。
 - **同じ券・同じ人数の start が 30 秒以内にもう一度来たら、ok（`dup=1`）を返す。** タイムアウト後の再送や ENT の二度押しで、成功したのに赤が出るのを防ぐ。
 - 開始で中継が呼ぶ API: 人数が違えば `POST /api/tickets/:id/action {"action":"people"}` → 不在なら `restore` → ブースが体験中なら `POST /api/booths/:id/action {"action":"end"}` → `{"action":"start","ticketId":…}`。
+- 呼び出しで中継が呼ぶ API: `POST /api/tickets/:id/action {"action":"call"}`（呼出中なら呼び直し）。
 
 ## probe.exe（実機調査用）
 C で書いた小さな調査ツール。Docker Desktop を起動してから `.\build.ps1` で `src\probe.exe` ができる（CeGCC を SourceForge から、古い libgmp/libmpfr を archive.debian.org から落とす。古い 32 ビットの cc1 はバインドマウント上のファイルを stat できないので、コンテナ内でビルドして exe だけ戻している）。

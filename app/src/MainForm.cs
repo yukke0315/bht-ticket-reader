@@ -1006,7 +1006,9 @@ namespace TicketReader
             if (d == 1)
             {
                 exitArmed = false;
-                string next = cfg.Booth == "A" ? "B" : cfg.Booth == "B" ? "C" : "A";
+                string list = cfg.Booths;   // ticket.ini の booths= の順 (既定 ABC)
+                int bi = cfg.Booth.Length == 1 ? list.IndexOf(cfg.Booth[0]) : -1;
+                string next = list[(bi + 1) % list.Length].ToString();
                 try
                 {
                     Config.SaveValue(Path.Combine(dir, "ticket.ini"), "booth", next);

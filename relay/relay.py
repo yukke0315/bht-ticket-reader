@@ -9,6 +9,8 @@ BHT からの要求は relay.ini の reader_key (BHT の ticket.ini と同じ値
 BHT 向けの API (応答は key=value の行、UTF-8。業務上の結果はすべて HTTP 200):
   GET  /tickets/{publicKey}?booth=A
   POST /tickets/{publicKey}/start      本文 booth=A&people=3
+  GET  /booths/A/queue                 ブースの待ち一覧 (呼び出し・待ち一覧の画面用)
+  POST /booths/A/call                  本文 ticket=<id>  その券を呼び出す (呼出中なら呼び直す)
   GET  /health                         中継と本番の死活 (人が見る用)
 
   {publicKey} はレシートの QR (https://…/t/<publicKey>) の最後の部分。
@@ -18,6 +20,9 @@ BHT 向けの API (応答は key=value の行、UTF-8。業務上の結果はす
   ng:   not_found  used  closed (体験済みか取消)  other_booth  booth_stopped  server (message あり)  auth
   warn: absent  not_called  early  late  busy (全部の台が体験中。開始すると、いちばん早く始めた組を終了する)
   lanes=2 (同時体験数)  running=A-002,A-003 (体験中の番号、台の順)
+  queue: result=ok booth=A status=running waiting=5 current=A-010
+         item=<id>,<番号>,<slot|queue>,<枠>,<人数>,<waiting|called>  (案内する順、最大 30 行)
+  call:  result=ok number= kind= slot= people=  /  ng reason=not_waiting (もう待ちにない) か server
   本番に届かないときは HTTP 502 (BHT は通信エラーとして扱い、開始なら ENT で再送できる)
 
 開始の手順 (本番の API を順に呼ぶ):
@@ -43,6 +48,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 JST = dt.timezone(dt.timedelta(hours=9))
 EARLY_MIN = 5          # 枠の 5 分前から通せる
 DUP_WINDOW = 30.0      # 同じ券・同じ人数の開始がこの秒数以内に来たら ok dup=1
+QUEUE_MAX = 30         # 待ち一覧で BHT に返す件数の上限
 
 
 class Upstream(Exception):
@@ -263,9 +269,44 @@ class Relay:
             return kv(result="ok", number=t["code"], booth=t["boothId"], people=people,
                       children=min(t.get("children", 0), people), started_at=started_at)
 
+    def queue(self, booth_id):
+        """ブースの待ち (呼出中を含む、案内する順) と体験中の番号"""
+        st = self.kiosk.state()
+        b = self.booth(st, booth_id)
+        if b is None:
+            return kv(result="ng", reason="server", message="ブース %s がありません" % booth_id)
+        w = [t for t in st.get("waiting", []) if t.get("boothId") == booth_id]
+        cur = b.get("current")
+        out = kv(result="ok", booth=booth_id, status=b.get("status"), waiting=len(w),
+                 current=cur["code"] if cur else "")
+        for t in w[:QUEUE_MAX]:
+            out += "item=%d,%s,%s,%s,%d,%s\n" % (t["id"], t["code"], t["type"], t.get("slotTime") or "",
+                                                 t["people"], t.get("status", ""))
+        return out
+
+    def call(self, booth_id, ticket_id):
+        """待ちの券を呼び出す (呼出中なら呼び直す)。BHT が画面に出していた券を id で指定する"""
+        with self.lock:
+            st = self.kiosk.state()
+            t = next((x for x in st.get("waiting", []) if x.get("id") == ticket_id), None)
+            if t is None or t.get("boothId") != booth_id:
+                return kv(result="ng", reason="not_waiting")
+            fields = dict(number=t["code"], booth=t["boothId"], kind=t["type"], slot=t.get("slotTime") or "",
+                          people=t["people"])
+            try:
+                self.kiosk.json("POST", "/api/tickets/%d/action" % t["id"], {"action": "call"})
+            except ApiError as e:
+                return kv(result="ng", reason="server", message=e.message, **fields)
+            log("呼出 %s" % t["code"])
+            return kv(result="ok", **fields)
+
 
 def valid_key(k):
     return 8 <= len(k) <= 64 and all(c.isalnum() or c in "-_" for c in k)
+
+
+def valid_booth(b):
+    return len(b) == 1 and "A" <= b <= "Z"
 
 
 def make_handler(relay, reader_key, kiosk):
@@ -310,6 +351,8 @@ def make_handler(relay, reader_key, kiosk):
                     return self.reply(502, kv(result="error", message=str(e)))
             if len(parts) == 2 and parts[0] == "tickets" and valid_key(parts[1]):
                 return self.run(lambda: relay.lookup(parts[1], q.get("booth", "")))
+            if len(parts) == 3 and parts[0] == "booths" and valid_booth(parts[1]) and parts[2] == "queue":
+                return self.run(lambda: relay.queue(parts[1]))
             self.reply(404, kv(result="error", message="not found"))
 
         def do_POST(self):
@@ -322,6 +365,11 @@ def make_handler(relay, reader_key, kiosk):
                 if not p.isdigit() or not 1 <= int(p) <= 20:
                     return self.reply(200, kv(result="ng", reason="bad_count"))
                 return self.run(lambda: relay.start(parts[1], form.get("booth", ""), int(p)))
+            if len(parts) == 3 and parts[0] == "booths" and valid_booth(parts[1]) and parts[2] == "call":
+                tid = form.get("ticket", "")
+                if not tid.isdigit() or len(tid) > 9:
+                    return self.reply(200, kv(result="ng", reason="not_waiting"))
+                return self.run(lambda: relay.call(parts[1], int(tid)))
             self.reply(404, kv(result="error", message="not found"))
 
     return Handler

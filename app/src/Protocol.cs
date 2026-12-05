@@ -191,6 +191,7 @@ namespace TicketReader
     {
         public string Server = "http://192.168.0.10:8080";   // 中継 (relay.py) を動かす PC
         public string Booth = "A";          // この端末を置くブース。空ならブースを見ない
+        public string Booths = "ABC";       // 設定画面の「ブースを変える」で順に切り替えるブース
         public string ReaderKey = "";       // 中継の relay.ini の reader_key= と同じ値
         public string Api = "http://robot-kiosk.rione.workers.dev";   // 受付 API (直接呼ぶとき)。http のみ
         public string Token = "";           // STAFF_TOKEN。書けば中継を通さず受付 API を直接呼ぶ
@@ -263,6 +264,12 @@ namespace TicketReader
                 case "result_ms": if (!Num(v, out n)) return false; ResultMs = n; return true;
                 case "key_clear": if (!Num(v, out n) || n < 1 || n > 255) return false; KeyClear = n; return true;
                 case "key_back": if (!Num(v, out n) || n < 1 || n > 255) return false; KeyBack = n; return true;
+                case "booths":
+                    v = v.Replace(",", "").Replace(" ", "");
+                    if (v.Length == 0 || v.Length > 26) return false;
+                    foreach (char c in v) if (c < 'A' || c > 'Z') return false;
+                    Booths = v;
+                    return true;
                 case "key_settings": if (!Num(v, out n) || n < 1 || n > 255) return false; KeySettings = n; return true;
             }
             return true;   // 知らないキーは無視 (新しい版の ini を古い exe で読んでも動くように)
