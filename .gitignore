@@ -21,3 +21,4 @@ sdk/bht-1281q/*.pdf
 # 端末ごとの記録と生成物
 sdk/bht-1281q/BHTAgent/devices.json
 tests/qr_sheet.html
+.DS_Store

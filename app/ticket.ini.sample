@@ -1,7 +1,18 @@
 # TicketReader.exe の設定。ticket.ini という名前で TicketReader.exe と同じフォルダーに置く。
 # key=value、# で始まる行はコメント。書かなかった項目は既定値。
 
-# 中継 (relay/relay.py) を動かす会場の PC。http のみ (BHT は本番の HTTPS を話せないため)
+# ---- 受付 API を直接呼ぶ (中継なし) ----
+# token= を書くと、中継を通さず端末から受付 API を直接呼ぶ。http のみ (BHT は本番の HTTPS を話せないため)
+# 注意: STAFF_TOKEN (全権限) が端末に置かれ、暗号化されずに Wi-Fi とインターネットを流れる
+api=http://robot-kiosk.rione.workers.dev
+token=
+
+# 整理券を印刷させる受付端末の名前 (受付端末の「設定 → 端末・プリンタ」の端末名、例 T2S-01)。
+# 空ならどの受付端末でもよい (先に受け取った 1 台が印刷する)。直接呼ぶときだけ使える
+print_terminal=
+
+# ---- 中継を使う (token= が空のとき) ----
+# 中継 (relay/relay.py) を動かす会場の PC。http のみ
 server=http://192.168.0.241:8080
 
 # この端末を置くブース (A/B/C)。空にするとブースを見ない
@@ -10,11 +21,14 @@ booth=A
 # 設定画面の「1 ブースを変える」で順に切り替えるブース
 booths=ABC
 
-# 中継の relay.ini の reader_key= と同じ値
+# 中継の relay.ini の reader_key= と同じ値 (直接呼ぶときは要らない)
 reader_key=
 
-# 1 回の通信の上限 (ミリ秒)。中継は開始で本番を最大 5 回呼ぶので長めにする
+# 1 回の照会・開始の上限 (ミリ秒)。開始では本番を最大 5 回呼ぶので長めにする
 timeout_ms=8000
+
+# 読み取った瞬間の音の高さ (Hz、200〜5000)。0 なら鳴らさない。高いほど「キーン」、低いほど「ポッ」
+read_beep_hz=1300
 
 # OK の結果画面から待機に戻るまで (ミリ秒、0 なら戻らない)
 result_ms=3000
@@ -23,3 +37,6 @@ result_ms=3000
 #   やめる・戻る: 実機の ESC キー (0x1B) と BKSP キー (0x08)
 key_clear=0x1B
 key_back=0x08
+
+# 5 回続けて押すと設定画面 (タスクバーも出る)。既定は F4 (0x73)
+key_settings=0x73

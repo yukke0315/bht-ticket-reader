@@ -1,47 +1,37 @@
-// 整理券リーダー本体の画面。
-//   画面の一番下に 3 つのソフトキー (ラベルと ▼) を描く。端末の物理キー BKSP / SCAN (トリガー) / ENT の真上に来る並び。
-//   待機:   トリガーでレシートの QR (https://…/t/<publicKey>) を読む。形式が違えば通信せずに赤。
-//           通ったら会場の PC の中継 (relay/relay.py) に GET /tickets/{publicKey}?booth=A で聞く。
-//           BKSP = 待ち一覧、ENT = 呼び出し、0 = 設定。
-//   確認:   番号・時間枠と人数を出す (正しい券なら OK の音)。人数は数字キー 1 つで直す (1〜定員)。
-//           ENT で POST /tickets/{publicKey}/start。warn (時間外・未呼出・不在・前の組が体験中) は黄色で、ENT は「それでも通す」。
-//   結果:   緑 = 体験開始 (少しして待機へ) / 赤 = 通せない・通信エラー。赤は BKSP か ENT で待機へ戻るが、赤のままでも次の券を読める。
-//           開始の通信エラーは ENT で同じ人数のまま再送する
-//           (中継が 30 秒以内の同じ start を ok dup=1 で返すので二重にならない)。
-//   呼び出し: 次の組 (待ちの先頭) と待ち組数・体験中の番号。ENT でその組を呼ぶ (POST /booths/A/call ticket=<id>)。
-//   待ち一覧: 待ちの組を案内する順に。▲▼ で選んで ENT で呼ぶ。
-//   設定:   ブース・中継・IP・端末名。1 = ブースを変える (ticket.ini に書く)、9 = アプリを終了。
+// 整理券リーダー本体の画面。待機 -> 確認 -> 結果 (と、通信中の表示)。
+//   待機: トリガーでレシートの QR (https://…/t/<publicKey>) を読む。形式が違えば通信せずに赤。
+//         通ったら受付 API (robot-kiosk) を直接呼んで (Direct.cs、ticket.ini に token= があるとき)、
+//         または会場の PC の中継 (relay/relay.py) に GET /tickets/{publicKey}?booth=A で聞いて、
+//         状態から券を探し、使えるか・時間枠どおりかを決める。
+//   確認: 番号・ブース・時間枠と人数を出す (正しい券なら OK の音)。人数は数字キー 1 つで直す (1〜定員)。
+//         ENT で POST /tickets/{publicKey}/start。warn (時間外・未呼出・不在・前の組が体験中) は黄色で、ENT をもう一度。
+//   結果: 緑 = 体験開始 (少しして待機へ) / 赤 = 通せない・通信エラー。赤のまま次の QR を読めば、そのまま次の照会へ進む (ENT か ESC でも消せる)。
+//         通信エラーは ENT で同じ人数のまま再送する
+//         (30 秒以内の同じ start は ok dup=1 になるので二重にならない)。
 // スキャンはスキャナー API で受けるので、キー入力とは混ざらない。
 // 画面は自分で描く (CF のコントロールでは大きな文字や色分けがしにくいため)。
 using System;
 using System.Drawing;
 using System.IO;
-using System.Net;
-using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
 
 namespace TicketReader
 {
-    public class MainForm : Form
+    public partial class MainForm : Form
     {
-        private enum Screen { Wait, Lookup, Confirm, Starting, Result, Fetch, Call, List, Calling, Settings }
-        private enum Mark { Check, Cross, Bang }
+        private enum Screen { Wait, Lookup, Confirm, Starting, Result, Settings, CallLoading, CallConfirm, Calling, ListLoading, List, Absent, Restoring, EndConfirm, Ending, Printing, Issue, Issuing }
 
         private static readonly Color Navy = Color.FromArgb(0x1F, 0x2D, 0x4F);
-        private static readonly Color Green = Color.FromArgb(0x3E, 0x9B, 0x4F);
-        private static readonly Color Yellow = Color.FromArgb(0xF0, 0xC0, 0x1C);
-        private static readonly Color Red = Color.FromArgb(0xD0, 0x3B, 0x36);
+        private static readonly Color Green = Color.FromArgb(0x2E, 0x9E, 0x4F);
+        private static readonly Color Yellow = Color.FromArgb(0xF5, 0xC8, 0x1E);
+        private static readonly Color Red = Color.FromArgb(0xD6, 0x3A, 0x34);
         private static readonly Color Gray = Color.FromArgb(0xDD, 0xE1, 0xE8);
         private static readonly Color Paper = Color.FromArgb(0xF3, 0xF5, 0xF9);
-        private static readonly Color Card = Color.White;
-        private static readonly Color Pill = Color.FromArgb(0xD8, 0xEA, 0xFB);
-        private static readonly Color Line = Color.FromArgb(0xD5, 0xDA, 0xE2);
+        private static readonly Color Pick = Color.FromArgb(0xD8, 0xEC, 0xFF);
         private static readonly Color Ink = Color.FromArgb(0x1A, 0x1A, 0x1A);
-        private static readonly Color Dim = Color.FromArgb(0x5F, 0x66, 0x72);
-        private static readonly Color DotMid = Color.FromArgb(0x80, 0x88, 0x9E);
-        private static readonly Color DotLight = Color.FromArgb(0xC2, 0xC7, 0xD3);
+        private static readonly Color Dim = Color.FromArgb(0x55, 0x5B, 0x66);
 
         private readonly Config cfg;
         private readonly Device device;
@@ -52,28 +42,27 @@ namespace TicketReader
         private Screen screen = Screen.Wait;
         private int seq;                    // 古い応答を捨てるための要求番号
         private int deadline;               // 通信の見張り (Environment.TickCount)
-        private int phase;                  // 通信中の点の動き
         private string key = "";            // 読んだ QR の publicKey
         private ApiResult look = new ApiResult();
         private int people;                 // 人数欄
+        private bool warnAck;               // warn を一度 ENT で確かめた
         private int sentPeople;
         private bool retry;                 // 結果画面で ENT = 再送
         private string lastLine = "";       // 待機画面に出す直前の結果
-
-        private ApiResult queue = new ApiResult();   // 呼び出し・待ち一覧の中身
-        private Screen fetchFor;            // 待ち一覧を取ったあとに出す画面 (Call / List)
-        private int sel, listTop;           // 待ち一覧で選んでいる行、先頭に出ている行
-        private QueueItem calling;          // 呼び出し中の券
-        private string hostName, hostIp;    // 設定画面に出す端末名と IP
+        private int settingsPresses;        // 設定キー (F4) を続けて押した回数
+        private int settingsLastTick;
+        private bool exitArmed;             // 設定画面で 9 を一度押した (もう一度で終了)
+        private string settingsMsg = "";
+        private ApiResult list = new ApiResult();   // 待ち一覧
+        private int listTop;                        // 一覧のスクロール位置 (行)
+        private int listSel = -1;                   // 選んでいる行 (ListLines の番号、-1 なら無し)
+        private int listRowsVisible = 8;            // 1 画面の行数 (描くときに決まる)
+        private string callTargetId = "";           // 一覧で選んだ組の id (空なら次の組を呼ぶ)
 
         private Color resColor;
-        private Mark resMark;
-        private bool resNg;                 // 赤 (戻る / 次を読む)
-        private string resTitle = "", resSub = "", resNote = "";
+        private string resTitle = "", resBig = "", resLine1 = "", resLine2 = "";
+        private ResKeys resKeys;                    // 結果画面の下のキー (何を押すとどうなるか)
 
-        private Bitmap buffer;
-        private Font fGiant, fHuge, fTitle, fBig, fKey, fMid, fLabel, fSmall;
-        private int hGiant, hHuge, hTitle, hBig, hKey, hMid, hSmall;   // 行の高さ (CF の Font には Height が無い)
 
         public MainForm()
         {
@@ -82,10 +71,11 @@ namespace TicketReader
             KeyPreview = true;
 
             dir = ExeDir();
-            cfg = Config.Load(IniPath);
+            cfg = Config.Load(Path.Combine(dir, "ticket.ini"));
             Log.Open(Path.Combine(dir, "ticket.log"));
-            Log.Write("--- start --- server=" + cfg.Server + " booth=" + cfg.Booth + " timeout=" + cfg.TimeoutMs
-                      + " reader_key=" + (cfg.ReaderKey.Length > 0 ? "set" : "MISSING"));
+            Log.Write("--- start --- " + (cfg.Direct ? "api=" + cfg.Api + " (direct)" : "server=" + cfg.Server + " (relay)")
+                      + " booth=" + cfg.Booth + " timeout=" + cfg.TimeoutMs
+                      + (cfg.Direct ? "" : " reader_key=" + (cfg.ReaderKey.Length > 0 ? "set" : "MISSING")));
             foreach (string e in cfg.Errors) Log.Write("ini: " + e);
 
             device = new Device(this);
@@ -98,20 +88,41 @@ namespace TicketReader
 
         // ---- PC シミュレーター用の入口 ----
         public void SimKey(Keys k) { HandleKey(k); }
-        public bool Busy
-        {
-            get { return screen == Screen.Lookup || screen == Screen.Starting || screen == Screen.Fetch || screen == Screen.Calling; }
-        }
+        public bool Busy { get { return screen == Screen.Lookup || screen == Screen.Starting || screen == Screen.CallLoading || screen == Screen.Calling || screen == Screen.ListLoading || screen == Screen.Restoring || screen == Screen.Ending || screen == Screen.Printing || screen == Screen.Issuing; } }
         public string ScreenName { get { return screen.ToString(); } }
-
-        private string IniPath { get { return Path.Combine(dir, "ticket.ini"); } }
 
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            device.Open();
-            if (device.OpenError != null) Log.Write("scanner open failed: " + device.OpenError);
+            OpenScanner();
+            PollBattery();
             clock.Enabled = true;
+        }
+
+        // スキャナーを開く。DENSO の kbifCE.exe (読んだ内容をキー入力に流す常駐ツール) が先に開いていたら止めて開き直す。
+        // 起動直後でまだ開けないときは、時計のたびに開き直す (OnClock)
+        private int scannerTries;
+        private int scannerWait;
+        private int frontTicks;             // 起動してからの時計の回数 (手前に戻すのは最初の 60 秒だけ)
+
+        private void OpenScanner()
+        {
+            device.Open();
+            if (device.OpenError == null) { if (scannerTries > 0) Log.Write("scanner opened"); scannerTries = 0; return; }
+            scannerTries++;
+            if (device.OpenError.IndexOf("already opened") >= 0)
+            {
+                int n = Native.Kill("kbifCE.exe");
+                if (n > 0)
+                {
+                    Log.Write("scanner was in use; stopped kbifCE.exe");
+                    System.Threading.Thread.Sleep(300);
+                    device.Open();
+                    if (device.OpenError == null) { Log.Write("scanner opened"); scannerTries = 0; return; }
+                }
+            }
+            if (scannerTries == 1 || scannerTries % 20 == 0) Log.Write("scanner open failed: " + device.OpenError);
+            Invalidate();
         }
 
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -148,55 +159,26 @@ namespace TicketReader
             retry = false;
             key = "";
             look = new ApiResult();
-            calling = null;
             Go(Screen.Wait);
         }
 
-        private void GoSettings()
-        {
-            if (hostName == null)
-            {
-                hostName = "";
-                hostIp = "";
-                try
-                {
-                    hostName = Dns.GetHostName();
-                    foreach (IPAddress a in Dns.GetHostEntry(hostName).AddressList)
-                        if (a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a)) { hostIp = a.ToString(); break; }
-                }
-                catch (Exception ex) { Log.Write("host info: " + ex.Message); }
-            }
-            resultTimer.Enabled = false;
-            Go(Screen.Settings);
-        }
-
-        private void ShowResult(Color color, Mark mark, string title, string sub, string note, bool ng, bool autoBack)
+        private void ShowResult(Color color, string title, string big, string l1, string l2, ResKeys keys, bool autoBack)
         {
             resColor = color;
-            resMark = mark;
-            resNg = ng;
-            resTitle = title; resSub = sub; resNote = note;
+            resTitle = title; resBig = big; resLine1 = l1; resLine2 = l2; resKeys = keys;
             resultTimer.Enabled = false;
             if (autoBack && cfg.ResultMs > 0)
             {
                 resultTimer.Interval = cfg.ResultMs;
                 resultTimer.Enabled = true;
             }
-            device.Buzz(!ng);
+            device.Buzz(color == Green);
             Go(Screen.Result);
         }
 
-        // 赤: 理由を大きく、番号と補足 (短ければ番号と同じ行) を下に
-        private void Reject(string reason, string number, string detail)
+        private void Reject(string reason, string big, string l2)
         {
-            string sub = number, note = detail;
-            if (detail.Length > 0 && detail.Length <= 10 && number.Length > 0) { sub = number + "  " + detail; note = ""; }
-            ShowResult(Red, Mark.Cross, Messages.Reason(reason), sub, note, true, false);
-        }
-
-        private void CommError(string title, string why, string note)
-        {
-            ShowResult(Red, Mark.Bang, title, why, note, true, false);
+            ShowResult(Red, "通せません", big, Messages.Reason(reason), l2, ResKeys.Next, false);
         }
 
         private void OnResultTimer(object sender, EventArgs e)
@@ -207,7 +189,16 @@ namespace TicketReader
 
         private void OnClock(object sender, EventArgs e)
         {
-            if (Busy && unchecked(Environment.TickCount - deadline) > 0)
+            // 起動して 60 秒の間は、ほかのアプリ (自動起動の BHTAgent の画面など) が手前に出たら前に戻る
+            if (frontTicks < 120 && screen != Screen.Settings)
+            {
+                frontTicks++;
+                if (Native.ToFront(Handle)) { Log.Write("brought to front"); Taskbar.Hide(); }
+            }
+            // スキャナーが開けていなければ 3 秒ごとに開き直す (時計は 0.5 秒ごと)
+            if (device.OpenError != null && !Busy && ++scannerWait >= 6) { scannerWait = 0; OpenScanner(); }
+            if (screen == Screen.Printing && !printInFlight) PrintTick();
+            if (Busy && (screen != Screen.Printing || printInFlight) && unchecked(Environment.TickCount - deadline) > 0)
             {
                 // HttpWebRequest のタイムアウトが効かなかった場合の見張り
                 seq++;
@@ -215,17 +206,25 @@ namespace TicketReader
                 OnReply(new HttpReply { Seq = seq, Error = "応答がありません (時間切れ)" });
                 return;
             }
-            if (Busy) { phase++; Invalidate(); return; }
-            Invalidate(new Rectangle(0, 0, ClientSize.Width, HeaderHeight));   // 時計
+            PollBattery();
+            if (cfg.Direct && !Busy) Kiosk.Prefetch(cfg.Api);   // 名前を裏で引いておく (5 分ごと。受付を待たせない)
+            if (Busy) Invalidate();   // 通信中の点を動かす
+            else Invalidate(new Rectangle(0, 0, ClientSize.Width, HeaderHeight));   // 時計
         }
 
         // ---- 読み取り ----
 
         private void OnScan(string data)
         {
+            if (screen == Screen.Settings) { Log.Write("scan ignored (settings)"); return; }
+            device.ReadBeep(cfg.ReadBeepHz);   // 読めたことをすぐ知らせる (受け付けるかどうかは後の音で分かる)
             if (Busy) { Log.Write("scan ignored (busy)"); return; }
-            if (screen == Screen.Result && retry)
-                Log.Write("WARNING start of " + Number + " left unconfirmed (new scan)");
+            if (screen == Screen.Result && resColor == Red)
+            {
+                // 赤のまま次を読んだら、赤を消して新しい券を照会する (ENT や ESC を押さなくてよい)
+                Log.Write("red dismissed by new scan" + (retry ? " (start retry abandoned " + Number + ")" : ""));
+                retry = false;
+            }
             if (screen == Screen.Confirm) Log.Write("confirm of " + Number + " abandoned by new scan");
 
             string s = ReceiptQr.Clean(data);
@@ -234,11 +233,8 @@ namespace TicketReader
             string k = ReceiptQr.Parse(s, out why);
             if (k == null)
             {
-                key = "";
-                look = new ApiResult();
-                retry = false;
-                string note = why == "reservation" ? "発券機で整理券に替えてもらう" : Shorten(s);
-                ShowResult(Red, Mark.Cross, Messages.Reason(why), "", note, true, false);
+                string hint = why == "reservation" ? "発券機で整理券に替えてもらう" : Shorten(s);
+                ShowResult(Red, "読み取りエラー", "×", Messages.Reason(why), hint, ResKeys.Next, false);
                 return;
             }
 
@@ -246,7 +242,8 @@ namespace TicketReader
             key = k;
             look = new ApiResult();
             retry = false;
-            Send("GET", "/tickets/" + k + "?booth=" + cfg.Booth, null);
+            if (cfg.Direct) SendDirect("lookup", 0);
+            else Send("GET", "/tickets/" + k + "?booth=" + cfg.Booth, null);
             Go(Screen.Lookup);
         }
 
@@ -255,37 +252,30 @@ namespace TicketReader
         private void Send(string method, string path, string body)
         {
             seq++;
-            phase = 0;
-            resultTimer.Enabled = false;
             deadline = unchecked(Environment.TickCount + cfg.TimeoutMs + 1500);
             Http.Send(this, seq, method, cfg.Server + path, body, cfg.ReaderKey, cfg.TimeoutMs, new HttpDone(OnReply));
         }
 
-        private void SendStart(int n)
+        // 中継を通さず受付 API を直接呼ぶ (ticket.ini に token= があるとき)。応答は中継と同じ形
+        private void SendDirect(string op, int n) { SendDirect(op, n, 0); }
+
+        private void SendDirect(string op, int n, int laneNo)
+        {
+            seq++;
+            deadline = unchecked(Environment.TickCount + cfg.TimeoutMs + 1500);
+            Direct.Send(this, seq, cfg, op, key, n, laneNo, new HttpDone(OnReply));
+        }
+
+        private void SendStart(int n) { SendStart(n, lane); }
+
+        private void SendStart(int n, int laneNo)
         {
             sentPeople = n;
-            Log.Write(string.Format("start {0} people={1}", Number, n));
-            Send("POST", "/tickets/" + key + "/start", string.Format("booth={0}&people={1}", cfg.Booth, n));
+            sentLane = laneNo;
+            Log.Write(string.Format("start {0} people={1}", Number, n) + (laneNo > 0 ? " lane=" + laneNo : ""));
+            if (cfg.Direct) SendDirect("start", n, laneNo);
+            else Send("POST", "/tickets/" + key + "/start", string.Format("booth={0}&people={1}", cfg.Booth, n));
             Go(Screen.Starting);
-        }
-
-        // 呼び出し・待ち一覧の中身を取る
-        private void Fetch(Screen then)
-        {
-            if (cfg.Booth.Length == 0) { Reject("no_booth", "", "設定 (0 キー) で決めてください"); return; }
-            fetchFor = then;
-            retry = false;
-            Log.Write("queue " + cfg.Booth + " for " + then);
-            Send("GET", "/booths/" + cfg.Booth + "/queue", null);
-            Go(Screen.Fetch);
-        }
-
-        private void SendCall(QueueItem q)
-        {
-            calling = q;
-            Log.Write("call " + q.Code + " id=" + q.Id);
-            Send("POST", "/booths/" + cfg.Booth + "/call", "ticket=" + q.Id);
-            Go(Screen.Calling);
         }
 
         private void OnReply(HttpReply r)
@@ -293,47 +283,595 @@ namespace TicketReader
             if (r.Seq != seq) { Log.Write("stale reply dropped"); return; }
             if (screen == Screen.Lookup) OnLookupDone(r);
             else if (screen == Screen.Starting) OnStartDone(r);
-            else if (screen == Screen.Fetch) OnFetchDone(r);
+            else if (screen == Screen.CallLoading) OnCallInfoDone(r);
             else if (screen == Screen.Calling) OnCallDone(r);
+            else if (screen == Screen.ListLoading) OnListDone(r);
+            else if (screen == Screen.Restoring) OnRestoreDone(r);
+            else if (screen == Screen.Ending) OnEndDone(r);
+            else if (screen == Screen.Printing) OnPrintDone(r);
+            else if (screen == Screen.Issuing) OnIssueDone(r);
         }
 
-        private static ApiResult Parsed(HttpReply r)
+        // ---- 待ち一覧 (待機画面で 1) ----
+        // ブースの体験中・待ち (API の順)・不在を出す。1 で取り直し、ENT で呼び出しへ、↑↓ か 2・8 でスクロール。
+
+        private void StartList()
+        {
+            if (!cfg.Direct)
+            {
+                ShowResult(Red, "待ち一覧", "!", "中継では見られません", "ticket.ini に token= が要ります", ResKeys.Back, false);
+                return;
+            }
+            key = "";
+            look = new ApiResult();
+            SendDirect("list", 0);
+            Go(Screen.ListLoading);
+        }
+
+        private void OnListDone(HttpReply r)
         {
             ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
-            return a == null || a.Result == ResultKind.None ? null : a;
+            if (a == null || a.Result != ResultKind.Ok)
+            {
+                string why = r.Error ?? "応答の形式が違います";
+                Log.Write("list error: " + why);
+                ShowResult(Red, "通信エラー", "!", why, "", ResKeys.Back, false);
+                return;
+            }
+            list = a;
+            listTop = 0;
+            listSel = FirstOf("w");   // 最初は待ちの先頭 (いちばん多い「呼ぶ」に合わせる)
+            if (listSel < 0) listSel = FirstSelectable(0, 1);
+            Log.Write(string.Format("list booth={0} waiting={1} absent={2}", cfg.Booth, a.Rows.Count, a.Absent.Count));
+            Go(Screen.List);
+        }
+
+        // 端末の F9〜F12 は 左・下・上・右
+        private static Keys Arrow(Keys k)
+        {
+            switch (k)
+            {
+                case Keys.F9: return Keys.Left;
+                case Keys.F10: return Keys.Down;
+                case Keys.F11: return Keys.Up;
+                case Keys.F12: return Keys.Right;
+            }
+            return k;
+        }
+
+        // 上下 (F11・F10、2・8) で 1 行、左右 (F9・F12) で 1 画面。見出しの行は飛ばす
+        private bool ListKey(Keys k)
+        {
+            int d = Digit(k);
+            k = Arrow(k);
+            if (d == 1) { StartList(); return true; }
+            int step;
+            if (k == Keys.Down || d == 8) step = 1;
+            else if (k == Keys.Up || d == 2) step = -1;
+            else if (k == Keys.Right) step = listRowsVisible;
+            else if (k == Keys.Left) step = -listRowsVisible;
+            else return false;
+            int n = ListLines().Count;
+            if (listSel < 0) { listSel = FirstSelectable(0, 1); Invalidate(); return true; }
+            int target = Math.Max(0, Math.Min(n - 1, listSel + step));
+            int sel = FirstSelectable(target, step > 0 ? 1 : -1);
+            if (sel < 0) sel = FirstSelectable(target, step > 0 ? -1 : 1);
+            if (sel >= 0) listSel = sel;
+            if (listSel < listTop) listTop = listSel > 0 && ListLines()[listSel - 1][0] == "h" ? listSel - 1 : listSel;
+            if (listSel >= listTop + listRowsVisible) listTop = listSel - listRowsVisible + 1;
+            Invalidate();
+            return true;
+        }
+
+        // from から dir の向きに、選べる行 (待ち・不在) を探す。無ければ -1
+        private int FirstSelectable(int from, int dir)
+        {
+            System.Collections.Generic.List<string[]> lines = ListLines();
+            for (int i = from; i >= 0 && i < lines.Count; i += dir)
+                if (lines[i][0] != "h") return i;
+            return -1;
+        }
+
+        // 一覧で選んだ組の呼び出し画面へ (もう一度 ENT で呼び出す)
+        private void CallSelected()
+        {
+            System.Collections.Generic.List<string[]> lines = ListLines();
+            if (listSel < 0 || listSel >= lines.Count || lines[listSel][0] == "h") { StartCall(); return; }
+            if (lines[listSel][0] == "r") { SelectEnd(lines[listSel][3].Split('|')); return; }
+            string[] r = lines[listSel][3] == null ? null : lines[listSel][3].Split('|');
+            if (r == null || r.Length < 6) { StartCall(); return; }
+            key = "";
+            look = new ApiResult();
+            look.Result = ResultKind.Ok;
+            look.Number = r[0];
+            look.Kind = r[1];
+            look.Slot = r[2];
+            look.People = TicketReader.Text.ToCount(r[3]);
+            look.Status = r[4];
+            look.Booth = cfg.Booth;
+            look.Waiting = list.Rows.Count;
+            look.Running = list.Running;
+            look.Lanes = list.Lanes;
+            callTargetId = r[5];
+            printTargetId = r[5];
+            if (look.Status == "absent")
+            {
+                absentFromScan = false;
+                // 不在の組は「すぐ呼ぶ・待ちの先頭へ・待ちの最後へ」を選ぶ画面へ
+                absentAt = r.Length > 6 ? r[6] : "";
+                Log.Write("absent select " + look.Number + " id=" + callTargetId);
+                Go(Screen.Absent);
+                return;
+            }
+            Log.Write("call select " + look.Number + " id=" + callTargetId);
+            Go(Screen.CallConfirm);
+        }
+
+        // 画面に出す行。種類 h = 見出し、r = 体験中、w = 待ち、a = 不在
+        private System.Collections.Generic.List<string[]> ListLines()
+        {
+            System.Collections.Generic.List<string[]> lines = new System.Collections.Generic.List<string[]>();
+            if (list.Runs.Count > 0)
+            {
+                lines.Add(new string[] { "h", "体験中" + (list.Lanes > 1 ? " " + list.Runs.Count + "/" + list.Lanes + "台" : ""), "", null });
+                foreach (string[] r in list.Runs) lines.Add(new string[] { "r", "", "running", string.Join("|", r) });
+                lines.Add(new string[] { "h", "待ち " + list.Rows.Count + " 組", "", null });
+            }
+            if (list.Rows.Count == 0) lines.Add(new string[] { "h", "待っている組はいません", "", null });
+            foreach (string[] r in list.Rows) lines.Add(new string[] { "w", RowText(r), r.Length > 4 ? r[4] : "", string.Join("|", r) });
+            if (list.Absent.Count > 0)
+            {
+                lines.Add(new string[] { "h", "不在 " + list.Absent.Count + " 組", "", null });
+                foreach (string[] r in list.Absent) lines.Add(new string[] { "a", RowText(r), "absent", string.Join("|", r) });
+            }
+            return lines;
+        }
+
+        private static string RowText(string[] r)
+        {
+            string no = r.Length > 0 ? r[0] : "?";
+            string when = r.Length > 2 && r[1] == "slot" && r[2].Length > 0 ? r[2] + "枠" : "順番待ち";
+            string ppl = r.Length > 3 && r[3] != "-1" ? r[3] + "名" : "";
+            return no + "  " + when + "  " + ppl;
+        }
+
+        // ---- 呼び出し (待機画面で ENT) ----
+        // ブースの次の組を見せ (callinfo)、ENT で呼び出す (call)。呼び出し済みならもう一度呼ぶ (recall)。
+
+        private void StartCall()
+        {
+            key = "";
+            callTargetId = "";
+            printTargetId = "";
+            look = new ApiResult();
+            if (!cfg.Direct)
+            {
+                ShowResult(Red, "呼び出し", "!", Messages.Reason("relay_mode"), "ticket.ini に token= が要ります", ResKeys.Back, false);
+                return;
+            }
+            Log.Write("call info");
+            SendDirect("callinfo", 0);
+            Go(Screen.CallLoading);
+        }
+
+        private void OnCallInfoDone(HttpReply r)
+        {
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
+            {
+                string why = r.Error ?? "応答の形式が違います";
+                Log.Write("call info error: " + why);
+                ShowResult(Red, "通信エラー", "!", why, "", ResKeys.Again, false);
+                return;
+            }
+            look = a;
+            printTargetId = a.Id;
+            Go(Screen.CallConfirm);
+        }
+
+        private void OnCallDone(HttpReply r)
+        {
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
+            {
+                string why = r.Error ?? "応答の形式が違います";
+                Log.Write("call error: " + why);
+                ShowResult(Red, "呼び出せたか不明", "!", why, "", ResKeys.Again, false);
+                return;
+            }
+            if (a.Result == ResultKind.Ng)
+            {
+                Log.Write("call -> ng " + a.Reason + " " + a.Message);
+                ShowResult(Red, "呼び出せません", a.Number.Length > 0 ? a.Number : "×",
+                           a.Message.Length > 0 ? a.Message : Messages.Reason(a.Reason), "", ResKeys.Back, false);
+                return;
+            }
+            Log.Write("call -> " + a.Number + (a.Dup ? " (recall)" : ""));
+            lastLine = "直前: " + a.Number + " 呼出 " + Clock.Now.ToString("HH:mm");
+            ShowResult(Green, a.Dup ? "もう一度呼び出しました" : "呼び出しました", a.Number, CallWhere(a),
+                       a.Waiting > 1 ? "このあと 待ち " + (a.Waiting - 1) + " 組" : "", ResKeys.None, true);
+        }
+
+        // ---- 整理券を印刷させる (呼び出し画面で 0) ----
+        // 受付端末 (T2s) に頼み (tickets/:id/action print)、print-jobs/:id を 1.5 秒ごとに見る。
+        // ふつうは 2〜4 秒で done。受付端末が 2 分受け取らなければ API が expired にする (あとから出ることはない)。
+        // ESC で見るのをやめても、頼んだ印刷は取り消されない
+        private string printTargetId = "";  // 呼び出し画面に出している組の id
+        private string printJob = "";       // 依頼の id (頼む前は "")
+        private string printStatus = "";    // pending | printing (画面に出す)
+        private bool printInFlight;         // 要求を送って応答を待っている
+        private int printNextTick, printStartTick, printErrors;
+        private const int PrintPollMs = 1500;
+        private const int PrintGiveUpMs = 150000;   // API の expired (2 分) より少し長く待つ
+
+        private bool CanPrint { get { return cfg.Direct && printTargetId.Length > 0 && look.Result == ResultKind.Ok; } }
+
+        private bool printIsIssue;          // 発行してすぐの印刷 (結果の文言を変える)
+
+        // ---- 整理券を発行する (待機画面で 0) ----
+        // 整理券を持っていない人に、このブースの順番待ちの券を作り (POST /api/tickets)、受付端末で印刷させる。
+        // 人数は数字キー (1〜定員)。発行できたかどうか分からないときは、二重に発行しないように自分ではやり直さない
+        private int knownCapacity;          // 照会で分かった 1 枚の定員 (まだ分からなければ 0)
+
+        private void OpenIssue()
+        {
+            key = "";
+            look = new ApiResult();
+            look.Booth = cfg.Booth;
+            look.Capacity = knownCapacity;
+            people = 1;
+            Log.Write("issue open");
+            Go(Screen.Issue);
+        }
+
+        private void StartIssue()
+        {
+            Log.Write("issue booth=" + cfg.Booth + " people=" + people + " requested" + (cfg.PrintTerminal.Length > 0 ? " print to " + cfg.PrintTerminal : ""));
+            sentPeople = people;
+            SendDirect("issue", people);
+            Go(Screen.Issuing);
+        }
+
+        private void OnIssueDone(HttpReply r)
+        {
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
+            {
+                string why = r.Error ?? "応答の形式が違います";
+                Log.Write("issue error: " + why);
+                ShowResult(Red, "発行できたか不明", "!", "発行できたか不明", why + " (受付端末の待ちで確かめる)", ResKeys.Back, false);
+                return;
+            }
+            if (a.Result == ResultKind.Ng)
+            {
+                Log.Write("issue -> ng " + a.Reason + " " + a.Message);
+                ShowResult(Red, "発行できません", "×", a.Message.Length > 0 ? a.Message : Messages.Reason(a.Reason), "", ResKeys.Back, false);
+                return;
+            }
+            look.Number = a.Number;
+            printTargetId = a.Id;
+            printIsIssue = true;
+            lastLine = "直前: " + a.Number + "  " + a.People + "名 発行 " + Clock.Now.ToString("HH:mm");
+            if (a.PrintError.Length > 0 || a.Job.Length == 0)
+            {
+                Log.Write("issue -> " + a.Number + " but print not requested: " + a.PrintError);
+                ShowResult(Red, "発行済み・印刷できず", a.Number, "発行済み・印刷できず", a.PrintError, ResKeys.Back, false);
+                return;
+            }
+            Log.Write("issue -> " + a.Number + " job=" + a.Job);
+            printJob = a.Job;
+            printStatus = a.Status;
+            printErrors = 0;
+            printInFlight = false;
+            printStartTick = Environment.TickCount;
+            printNextTick = unchecked(Environment.TickCount + PrintPollMs);
+            Go(Screen.Printing);
+        }
+
+        private void StartPrint()
+        {
+            printIsIssue = false;
+            Log.Write("print " + look.Number + " id=" + printTargetId + " requested" + (cfg.PrintTerminal.Length > 0 ? " to " + cfg.PrintTerminal : ""));
+            key = printTargetId;
+            printJob = "";
+            printStatus = "";
+            printErrors = 0;
+            printStartTick = Environment.TickCount;
+            printInFlight = true;
+            SendDirect("print", 0);
+            Go(Screen.Printing);
+        }
+
+        // 時計 (0.5 秒) から呼ぶ。次に見る時刻になったら状態を聞く
+        private void PrintTick()
+        {
+            if (unchecked(Environment.TickCount - printStartTick) > PrintGiveUpMs)
+            {
+                Log.Write("print job " + printJob + " no result in " + PrintGiveUpMs / 1000 + "s");
+                ShowResult(Red, "印刷できたか不明", look.Number, printIsIssue ? "発行済み・印刷は不明" : "印刷できたか不明", "受付端末から返事がありません", ResKeys.Back, false);
+                return;
+            }
+            if (unchecked(Environment.TickCount - printNextTick) < 0) return;
+            key = printJob;
+            printInFlight = true;
+            SendDirect("printjob", 0);
+        }
+
+        private void OnPrintDone(HttpReply r)
+        {
+            printInFlight = false;
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
+            {
+                string why = r.Error ?? "応答の形式が違います";
+                Log.Write("print error: " + why);
+                if (printJob.Length == 0)
+                {
+                    // 頼めたかどうか分からない。もう一度頼むと 2 枚出るかもしれないので、受付端末で確かめてもらう
+                    ShowResult(Red, "頼めたか不明", look.Number, "印刷を頼めたか不明", why + " (受付端末で確かめる)", ResKeys.Back, false);
+                    return;
+                }
+                if (++printErrors >= 3)
+                {
+                    ShowResult(Red, "印刷できたか不明", look.Number, printIsIssue ? "発行済み・印刷は不明" : "印刷できたか不明", why + " (受付端末で確かめる)", ResKeys.Back, false);
+                    return;
+                }
+                printNextTick = unchecked(Environment.TickCount + PrintPollMs);   // 一度の通信エラーなら見続ける
+                return;
+            }
+            if (a.Result == ResultKind.Ng)
+            {
+                Log.Write("print -> ng " + a.Reason + " " + a.Message);
+                ShowResult(Red, "印刷できません", look.Number, a.Message.Length > 0 ? a.Message : Messages.Reason(a.Reason), "", ResKeys.Back, false);
+                return;
+            }
+            printErrors = 0;
+            if (a.Job.Length > 0) printJob = a.Job;
+            if (a.Status != printStatus) Log.Write("print job " + printJob + " " + a.Status + (a.ClaimedBy.Length > 0 ? " by " + a.ClaimedBy : ""));
+            printStatus = a.Status;
+            if (a.Status == "done")
+            {
+                if (!printIsIssue) lastLine = "直前: " + look.Number + " 印刷 " + Clock.Now.ToString("HH:mm");
+                ShowResult(Green, printIsIssue ? "発行しました" : "印刷しました", look.Number, a.ClaimedBy.Length > 0 ? a.ClaimedBy + " で印刷" : "", "", ResKeys.None, true);
+                return;
+            }
+            if (a.Status == "failed")
+            {
+                ShowResult(Red, "印刷できませんでした", look.Number, printIsIssue ? "発行済み・印刷できず" : "印刷できませんでした",
+                           a.Message.Length > 0 ? a.Message : "受付端末のプリンタを確かめてください", ResKeys.Back, false);
+                return;
+            }
+            if (a.Status == "expired")
+            {
+                ShowResult(Red, "印刷されませんでした", look.Number, printIsIssue ? "発行済み・印刷されず" : "印刷されませんでした",
+                           cfg.PrintTerminal.Length > 0 ? cfg.PrintTerminal + " が受け取りませんでした" : "受付端末が受け取りませんでした", ResKeys.Back, false);
+                return;
+            }
+            printNextTick = unchecked(Environment.TickCount + PrintPollMs);   // pending・printing
+            Invalidate();
+        }
+
+        // ---- 開始する台 (同時体験数が 2 以上のとき) ----
+        // 最初は空いている一番若い台。全部埋まっていれば、いちばん早く始めた組 (current) の台。
+        // 体験中の台を選ぶと黄色になり、その台の組を終えてから始める。
+        private int lane;               // 0 = 台を選ばない (同時体験数 1・中継)
+        private int sentLane;
+        private string baseReason = ""; // 照会のときの注意 (台を選び直しても、時間枠・未呼出などの注意は残す)
+
+        private bool UseLanes { get { return cfg.Direct && look.Lanes > 1; } }
+
+        // 台ごとの体験中の番号 (いなければ "")
+        private string LaneCode(int n)
+        {
+            foreach (string part in look.RunningLanes.Split(','))
+            {
+                int c = part.IndexOf(':');
+                if (c > 0 && part.Substring(0, c) == n.ToString()) return part.Substring(c + 1);
+            }
+            return "";
+        }
+
+        private int DefaultLane()
+        {
+            if (!UseLanes) return 0;
+            for (int i = 1; i <= look.Lanes; i++) if (LaneCode(i).Length == 0) return i;
+            for (int i = 1; i <= look.Lanes; i++) if (LaneCode(i) == look.Current) return i;
+            return 1;
+        }
+
+        // 選んだ台に合わせて、黄色 (その台が体験中) か白かを決め直す
+        private void ApplyLane()
+        {
+            if (!UseLanes) { lane = 0; return; }
+            if (lane < 1 || lane > look.Lanes) lane = DefaultLane();
+            string occ = LaneCode(lane);
+            look.Current = occ;
+            if (baseReason.Length == 0 || baseReason == "busy")
+            {
+                look.Result = occ.Length > 0 ? ResultKind.Warn : ResultKind.Ok;
+                look.Reason = occ.Length > 0 ? "busy" : "";
+            }
+            else
+            {
+                look.Result = ResultKind.Warn;
+                look.Reason = baseReason;
+            }
+        }
+
+        // ---- 体験を終える (待ち一覧で体験中の組を選ぶ) ----
+        // 選ぶと確かめる画面へ、ENT で終える (booths/:id/action end に ticketId)。終えると取り消せないので 1 回挟む
+        private int endLane;
+        private string endStarted = "";
+
+        private int FirstOf(string kind)
+        {
+            System.Collections.Generic.List<string[]> lines = ListLines();
+            for (int i = 0; i < lines.Count; i++) if (lines[i][0] == kind) return i;
+            return -1;
+        }
+
+        // r = 台, 番号, 人数, 始めた時刻, id
+        private void SelectEnd(string[] r)
+        {
+            if (r.Length < 5) return;
+            key = "";
+            look = new ApiResult();
+            look.Result = ResultKind.Ok;
+            look.Number = r[1];
+            look.People = TicketReader.Text.ToCount(r[2]);
+            look.Booth = cfg.Booth;
+            look.Lanes = list.Lanes;
+            endLane = TicketReader.Text.ToCount(r[0]);
+            endStarted = r[3];
+            callTargetId = r[4];
+            Log.Write("end select " + look.Number + " lane=" + endLane + " id=" + callTargetId);
+            Go(Screen.EndConfirm);
+        }
+
+        private void StartEnd()
+        {
+            key = callTargetId;
+            Log.Write("end " + look.Number + " requested");
+            SendDirect("end", 0);
+            Go(Screen.Ending);
+        }
+
+        private void OnEndDone(HttpReply r)
+        {
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
+            {
+                string why = r.Error ?? "応答の形式が違います";
+                Log.Write("end error: " + why);
+                ShowResult(Red, "終えたか不明", "!", why, "待ち一覧で確かめてください", ResKeys.Back, false);
+                return;
+            }
+            if (a.Result == ResultKind.Ng)
+            {
+                Log.Write("end -> ng " + a.Reason + " " + a.Message);
+                ShowResult(Red, "終えられません", look.Number, a.Message.Length > 0 ? a.Message : Messages.Reason(a.Reason), "", ResKeys.Back, false);
+                return;
+            }
+            Log.Write("end -> " + a.Number + " lane=" + a.Lane);
+            lastLine = "直前: " + a.Number + " 終了 " + Clock.Now.ToString("HH:mm");
+            ShowResult(Green, "体験を終えました", a.Number, a.Lanes > 1 && a.Lane > 0 ? a.Lane + "台目が空きました" : "", "", ResKeys.None, true);
+        }
+
+        // 始めてから何分か (時刻が読めなければ -1)
+        private int MinutesSince(string hm)
+        {
+            int c = hm.IndexOf(':');
+            if (c <= 0) return -1;
+            try
+            {
+                int start = int.Parse(hm.Substring(0, c)) * 60 + int.Parse(hm.Substring(c + 1));
+                DateTime n = Clock.Now;
+                int d = n.Hour * 60 + n.Minute - start;
+                return d < 0 ? d + 24 * 60 : d;
+            }
+            catch (Exception) { return -1; }
+        }
+
+        // ---- 不在の組を戻す (待ち一覧で不在の組を選ぶ) ----
+        // 1: すぐ呼ぶ (呼出表示に出す)、2: 待ちの先頭へ、3: 待ちの最後へ。restore の position = call / front / back
+        private string absentAt = "";   // 不在にした時刻 (HH:mm)
+        private bool absentFromScan;    // 券を読んで来た (1 は「いま開始する」)。一覧から来たときは 1 = すぐ呼ぶ
+
+        // 不在の券を読んで「いま開始する」: 人数を確かめる画面へ。開始するときに元の順番に戻してから始める (Direct.Start)。
+        // 全部の台が埋まっていれば、いつもどおり黄色の「体験中」で確かめる
+        private void StartFromAbsent()
+        {
+            Log.Write("absent " + look.Number + " -> start now");
+            warnAck = false;
+            baseReason = look.Current.Length > 0 ? "busy" : "";
+            if (look.Current.Length > 0) { look.Result = ResultKind.Warn; look.Reason = "busy"; }
+            else { look.Result = ResultKind.Ok; look.Reason = ""; }
+            ApplyLane();
+            Go(Screen.Confirm);
+        }
+
+        private void StartRestore(int n)
+        {
+            key = callTargetId;
+            Log.Write("restore " + look.Number + " " + Direct.RestorePosition(n) + " requested");
+            SendDirect("restore", n);
+            Go(Screen.Restoring);
+        }
+
+        private void OnRestoreDone(HttpReply r)
+        {
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
+            {
+                string why = r.Error ?? "応答の形式が違います";
+                Log.Write("restore error: " + why);
+                ShowResult(Red, "戻せたか不明", "!", why, "待ち一覧で確かめてください", ResKeys.Back, false);
+                return;
+            }
+            if (a.Result == ResultKind.Ng)
+            {
+                Log.Write("restore -> ng " + a.Reason + " " + a.Message);
+                ShowResult(Red, "戻せません", a.Number.Length > 0 ? a.Number : look.Number,
+                           a.Message.Length > 0 ? a.Message : Messages.Reason(a.Reason), "", ResKeys.Back, false);
+                return;
+            }
+            Log.Write("restore -> " + a.Number + " " + a.Position);
+            string title = a.Position == "call" ? "呼び出しました" : a.Position == "front" ? "待ちの先頭に戻しました" : "待ちの最後に戻しました";
+            lastLine = "直前: " + a.Number + (a.Position == "call" ? " 呼出 " : " 不在から戻す ") + Clock.Now.ToString("HH:mm");
+            ShowResult(Green, title, a.Number, CallWhere(a), "", ResKeys.None, true);
+        }
+
+        private static string CallWhere(ApiResult a)
+        {
+            string s = a.Kind == "slot" && a.Slot.Length > 0 ? a.Slot + " 枠" : "順番待ち";
+            return a.People > 0 ? s + "  " + a.People + "名" : s;
         }
 
         private void OnLookupDone(HttpReply r)
         {
-            ApiResult a = Parsed(r);
-            if (a == null)
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
             {
                 string why = r.Error ?? "応答の形式が違います";
                 Log.Write("lookup error: " + why);
-                CommError("通信エラー", why, "もう一度読んでください");
+                ShowResult(Red, "通信エラー", "!", why, "もう一度読んでください", ResKeys.Next, false);
                 return;
             }
             look = a;
+            if (a.Capacity >= 1) knownCapacity = a.Capacity;
             Log.Write(string.Format("lookup {0} [{1}] -> {2} {3} people={4}", Number, key, a.Result, a.Reason, a.People));
             if (a.Result == ResultKind.Ng)
             {
-                Reject(a.Reason, a.Number, NgLine(a));
+                Reject(a.Reason, a.Number.Length > 0 ? a.Number : "×", NgLine(a));
                 return;
             }
+            warnAck = false;
             people = a.People >= 1 ? a.People : 1;   // 受付で変えた後の人数 (サーバーの値)
+            baseReason = a.Result == ResultKind.Warn ? a.Reason : "";
+            lane = DefaultLane();
+            ApplyLane();
             device.Buzz(a.Result == ResultKind.Ok);   // 正しい券は OK の音、warn は注意の音
+            if (a.Result == ResultKind.Warn && a.Reason == "absent" && cfg.Direct && a.Id.Length > 0)
+            {
+                // 不在の券を読んだ: いま開始するか、待ちの先頭・最後に戻すかを選ぶ
+                absentFromScan = true;
+                callTargetId = a.Id;
+                absentAt = a.AbsentAt;
+                Go(Screen.Absent);
+                return;
+            }
             Go(Screen.Confirm);
         }
 
         private void OnStartDone(HttpReply r)
         {
-            ApiResult a = Parsed(r);
-            if (a == null)
+            ApiResult a = r.Error == null ? ApiResult.Parse(r.Body) : null;
+            if (a == null || a.Result == ResultKind.None)
             {
                 string why = r.Error ?? "応答の形式が違います";
                 Log.Write("start error: " + why);
                 retry = true;
-                ShowResult(Red, Mark.Bang, "記録できたか不明", Number + "  " + sentPeople + "名", why, true, false);
+                ShowResult(Red, "未確定 (通信エラー)", "!", why, sentPeople + "名で再送します", ResKeys.Retry, false);
                 return;
             }
             retry = false;
@@ -342,7 +880,7 @@ namespace TicketReader
             {
                 int n = a.People >= 1 ? a.People : sentPeople;
                 lastLine = string.Format("直前: {0}  {1}名 開始 {2}", Number, n, Clock.Now.ToString("HH:mm"));
-                ShowResult(Green, Mark.Check, "体験開始", Number + "   " + n + "名", "", false, true);
+                ShowResult(Green, "体験開始", Number, n + "名" + (a.Lane > 0 ? "　" + a.Lane + "台目" : ""), "", ResKeys.None, true);
             }
             else
             {
@@ -350,60 +888,15 @@ namespace TicketReader
             }
         }
 
-        private void OnFetchDone(HttpReply r)
-        {
-            ApiResult a = Parsed(r);
-            if (a == null)
-            {
-                string why = r.Error ?? "応答の形式が違います";
-                Log.Write("queue error: " + why);
-                CommError("通信エラー", why, "待ちの一覧を取れません");
-                return;
-            }
-            if (a.Result != ResultKind.Ok)
-            {
-                Log.Write("queue -> " + a.Result + " " + a.Reason);
-                Reject(a.Reason, "", a.Message);
-                return;
-            }
-            queue = a;
-            if (queue.Waiting < 0) queue.Waiting = queue.Items.Count;
-            sel = 0;
-            listTop = 0;
-            Log.Write(string.Format("queue -> waiting={0} current={1} next={2}", queue.Waiting, queue.Current,
-                                    queue.Items.Count > 0 ? queue.Items[0].Code : "-"));
-            Go(fetchFor);
-        }
-
-        private void OnCallDone(HttpReply r)
-        {
-            ApiResult a = Parsed(r);
-            string code = calling != null ? calling.Code : "";
-            if (a == null)
-            {
-                string why = r.Error ?? "応答の形式が違います";
-                Log.Write("call error: " + why);
-                CommError("呼べたか不明", why, "待ち一覧で確かめてください");
-                return;
-            }
-            Log.Write(string.Format("call {0} -> {1} {2}", code, a.Result, a.Reason));
-            if (a.Result != ResultKind.Ok)
-            {
-                Reject(a.Reason, code, a.Message);
-                return;
-            }
-            string num = a.Number.Length > 0 ? a.Number : code;
-            ShowResult(Navy, Mark.Check, "呼び出しました", a.People >= 1 ? num + "   " + a.People + "名" : num, "", false, true);
-        }
-
-        // 赤の画面の補足: サーバーの文があればそれ、使用済みなら入場の時刻、別ブースならどのブースか
+        // 赤の画面の 2 行目: サーバーの文があればそれ、使用済みなら開始の時刻と人数、別ブースならどのブースか
         private static string NgLine(ApiResult a)
         {
             if (a.Message.Length > 0) return a.Message;
-            if (a.Reason == "other_booth" && a.Booth.Length > 0) return "ブース " + a.Booth + " の券";
+            if (a.Reason == "other_booth" && a.Booth.Length > 0) return "ブース " + a.Booth + " の券です";
             if (a.Reason != "used") return "";
             string t = a.StartedTime;
-            return t.Length > 0 ? t + " に入場" : "";
+            if (t.Length > 0 && a.People >= 1) return string.Format("{0} に {1}名で開始済み", t, a.People);
+            return t.Length > 0 ? t + " に開始済み" : "";
         }
 
         private static string Shorten(string s) { return s.Length > 24 ? s.Substring(0, 24) + "…" : s; }
@@ -413,41 +906,153 @@ namespace TicketReader
         protected override void OnKeyDown(KeyEventArgs e)
         {
             if (HandleKey(e.KeyCode)) e.Handled = true;
+            else Log.Write(string.Format("key 0x{0:X2} (not used)", (int)e.KeyCode));   // key_settings などを決めるとき用
             base.OnKeyDown(e);
         }
 
         private bool HandleKey(Keys k)
         {
             int kc = (int)k;
-            if (kc == cfg.KeyClear || kc == cfg.KeyBack) { OnBack(kc == cfg.KeyBack); return true; }   // ESC と BKSP は「やめる・戻る」
-            if (k == Keys.Enter) { OnEnter(); return true; }
-            int d = Digit(k);
-            switch (screen)
+            if (kc == cfg.KeySettings && screen != Screen.Settings)
             {
-                case Screen.Wait:
-                    if (d != 0) return false;
-                    GoSettings();
-                    return true;
-
-                case Screen.Confirm:
-                    // 人数は 1 桁 (1 組の上限は API の定員 capacity、今は 4)。押した数字で置き換える
-                    if (d < 0) return false;
-                    if (d >= 1 && d <= MaxPeople) people = d;
-                    else device.Buzz(false);
-                    Invalidate();
-                    return true;
-
-                case Screen.List:
-                    if (k == Keys.Up || k == Keys.Left) { MoveSel(-1); return true; }
-                    if (k == Keys.Down || k == Keys.Right) { MoveSel(1); return true; }
-                    return false;
-
-                case Screen.Settings:
-                    if (d == 1) { ChangeBooth(); return true; }
-                    if (d == 9) { Log.Write("exit from settings"); Close(); return true; }
-                    return false;
+                // 続けて 5 回 (押す間が 1.5 秒以内) で設定画面
+                int now = Environment.TickCount;
+                settingsPresses = settingsPresses > 0 && unchecked(now - settingsLastTick) <= 1500 ? settingsPresses + 1 : 1;
+                settingsLastTick = now;
+                if (settingsPresses >= 5 && !Busy) { settingsPresses = 0; OpenSettings(); }
+                return true;
             }
-            return false;
+            settingsPresses = 0;
+            if (screen == Screen.Settings) return SettingsKey(k);
+            // 待機画面の BKSP は「待ち一覧」 (画面の左下に出している)。ほかの画面では ESC と BKSP はどちらも「やめる・戻る」
+            if (screen == Screen.Wait && kc == cfg.KeyBack && cfg.Direct) { StartList(); return true; }
+            if (kc == cfg.KeyClear || kc == cfg.KeyBack) { OnClear(); return true; }
+            if (k == Keys.Enter) { OnEnter(); return true; }
+            if (screen == Screen.Wait && Digit(k) == 1 && cfg.Direct) { StartList(); return true; }
+            if (screen == Screen.Wait && Digit(k) == 0 && cfg.Direct) { OpenIssue(); return true; }
+            if (screen == Screen.Issue)
+            {
+                int n = Digit(k);
+                if (n < 0) return false;
+                if (n >= 1 && n <= MaxPeople) people = n; else device.Buzz(false);
+                Invalidate();
+                return true;
+            }
+            if (screen == Screen.List) return ListKey(k);
+            if (screen == Screen.CallConfirm && Digit(k) == 0)
+            {
+                if (CanPrint) StartPrint(); else device.Buzz(false);
+                return true;
+            }
+            if (screen == Screen.Absent)
+            {
+                int n = Digit(k);
+                if (n == 1 && absentFromScan) { StartFromAbsent(); return true; }
+                if (n >= 1 && n <= 3) { StartRestore(n); return true; }
+                return false;
+            }
+            if (screen != Screen.Confirm) return false;
+
+            // F1〜F3: 開始する台を選ぶ (同時体験数が 2 以上のブースで、直接のとき)。
+            // 4 台目は画面を指で押したときだけ (F4 は設定画面のキーなので、画面の 4 台目は F5 として届ける)
+            if ((k >= Keys.F1 && k <= Keys.F3) || k == Keys.F5)
+            {
+                int n = k == Keys.F5 ? 4 : k - Keys.F1 + 1;
+                if (!UseLanes || n > look.Lanes) { device.Buzz(false); return true; }
+                lane = n;
+                warnAck = false;
+                ApplyLane();
+                Log.Write("lane " + n + " for " + Number);
+                Invalidate();
+                return true;
+            }
+
+            // 人数は 1 桁 (1 組の上限は API の定員 capacity、今は 4)。押した数字で置き換える
+            int d = Digit(k);
+            if (d < 0) return false;
+            if (d >= 1 && d <= MaxPeople) people = d;
+            else device.Buzz(false);
+            Invalidate();
+            return true;
+        }
+
+        // ---- 設定画面 (F4 を 5 回) ----
+        // タスクバーを出し、今の設定と端末の様子を見せる。1: ブースを変える (ticket.ini に保存)、9 を 2 回: 終了、
+        // ESC か ENT で戻る (タスクバーはまた隠す)。
+
+        private void OpenSettings()
+        {
+            resultTimer.Enabled = false;
+            exitArmed = false;
+            settingsMsg = "";
+            Log.Write("settings open");
+            Taskbar.Show();
+            Go(Screen.Settings);
+        }
+
+        private void CloseSettings()
+        {
+            Log.Write("settings close");
+            Taskbar.Hide();
+            BringToFront();
+            GoWait();
+        }
+
+        private bool SettingsKey(Keys k)
+        {
+            int kc = (int)k;
+            if (kc == cfg.KeyClear || kc == cfg.KeyBack || k == Keys.Enter) { CloseSettings(); return true; }
+            int d = Digit(k);
+            if (d == 1)
+            {
+                exitArmed = false;
+                string list = cfg.Booths;   // ticket.ini の booths= の順 (既定 ABC)
+                int bi = cfg.Booth.Length == 1 ? list.IndexOf(cfg.Booth[0]) : -1;
+                string next = list[(bi + 1) % list.Length].ToString();
+                try
+                {
+                    Config.SaveValue(Path.Combine(dir, "ticket.ini"), "booth", next);
+                    cfg.Booth = next;
+                    settingsMsg = "ブースを " + next + " にしました";
+                    Log.Write("settings booth=" + next);
+                }
+                catch (Exception ex)
+                {
+                    settingsMsg = "保存できません: " + ex.Message;
+                    Log.Write("settings save failed: " + ex.Message);
+                }
+            }
+            else if (d == 9)
+            {
+                if (exitArmed) { Log.Write("settings exit"); Close(); return true; }
+                exitArmed = true;
+                settingsMsg = "もう一度 9 で終了します";
+            }
+            else return false;
+            Invalidate();
+            return true;
+        }
+
+        private static string DeviceIp()
+        {
+            try
+            {
+                foreach (System.Net.IPAddress a in System.Net.Dns.GetHostEntry(System.Net.Dns.GetHostName()).AddressList)
+                    if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) return a.ToString();
+            }
+            catch (Exception) { }
+            return "-";
+        }
+
+        private string ExeDate()
+        {
+            try
+            {
+                string exe = Assembly.GetExecutingAssembly().GetName().CodeBase;
+                if (exe.StartsWith("file:")) exe = new Uri(exe).LocalPath;
+                return File.GetLastWriteTime(exe).ToString("yyyy-MM-dd HH:mm");
+            }
+            catch (Exception) { return "-"; }
         }
 
         private int MaxPeople { get { return look.Capacity >= 1 && look.Capacity <= 9 ? look.Capacity : 9; } }
@@ -459,601 +1064,127 @@ namespace TicketReader
             return -1;
         }
 
-        private void MoveSel(int step)
-        {
-            int n = queue.Items.Count;
-            if (n == 0) return;
-            sel = Math.Max(0, Math.Min(n - 1, sel + step));
-            Invalidate();
-        }
-
-        private void ChangeBooth()
-        {
-            string list = cfg.Booths;
-            int i = cfg.Booth.Length == 1 ? list.IndexOf(cfg.Booth[0]) : -1;
-            string next = list[(i + 1) % list.Length].ToString();
-            if (!Config.SaveValue(IniPath, "booth", next))
-            {
-                Log.Write("booth change failed (ticket.ini not writable)");
-                device.Buzz(false);
-                return;
-            }
-            cfg.Booth = next;
-            Log.Write("booth -> " + next);
-            device.Buzz(true);
-            Invalidate();
-        }
-
         private void OnEnter()
         {
             switch (screen)
             {
                 case Screen.Wait:
-                    Fetch(Screen.Call);
+                    StartCall();
+                    break;
+                case Screen.List:
+                    CallSelected();
+                    break;
+                case Screen.EndConfirm:
+                    StartEnd();
+                    break;
+                case Screen.CallConfirm:
+                    if (look.Result != ResultKind.Ok) { GoWait(); break; }
+                    Log.Write("call " + look.Number + " requested" + (callTargetId.Length > 0 ? " (selected)" : ""));
+                    if (callTargetId.Length > 0) { key = callTargetId; SendDirect("callid", 0); }
+                    else SendDirect("call", 0);
+                    Go(Screen.Calling);
+                    break;
+                case Screen.Issue:
+                    StartIssue();
                     break;
                 case Screen.Confirm:
                     if (people < 1) { device.Buzz(false); return; }
-                    SendStart(people);   // warn でも ENT 1 回 (右のソフトキーが「それでも通す」)
+                    if (look.Result == ResultKind.Warn && !warnAck) { warnAck = true; Invalidate(); return; }
+                    SendStart(people);
                     break;
                 case Screen.Result:
-                    if (retry) SendStart(sentPeople);
+                    if (retry) SendStart(sentPeople, sentLane);
+                    else if (resKeys == ResKeys.Again) StartCall();   // 呼び出しの通信エラー
                     else GoWait();
-                    break;
-                case Screen.Call:
-                    if (queue.Items.Count > 0) SendCall(queue.Items[0]);
-                    else device.Buzz(false);
-                    break;
-                case Screen.List:
-                    if (sel < queue.Items.Count) SendCall(queue.Items[sel]);
-                    else device.Buzz(false);
                     break;
             }
         }
 
-        private void OnBack(bool bksp)
+        private void OnClear()
         {
-            if (screen == Screen.Wait)
-            {
-                if (bksp) Fetch(Screen.List);   // 待機の左のソフトキー「一覧」
-                return;
-            }
             if (Busy)
             {
                 seq++;   // 届いた応答は捨てる
-                Log.Write("cancel " + screen + " " + (calling != null ? calling.Code : Number));
+                Log.Write("cancel " + Number);
                 if (screen == Screen.Starting)
                     Log.Write("WARNING start of " + Number + " may or may not be recorded");
+                if (screen == Screen.Issuing)
+                    Log.Write("WARNING issue may or may not be recorded");
+                if (screen == Screen.Printing)
+                    Log.Write("print watch left (job " + (printJob.Length > 0 ? printJob : "not yet") + ")");
             }
             else if (screen == Screen.Result && retry)
             {
                 Log.Write("WARNING start of " + Number + " left unconfirmed");
             }
-            GoWait();
+            if (screen != Screen.Wait) GoWait();
         }
 
-        // 画面の右上 (時計) を押すと設定
-        protected override void OnMouseDown(MouseEventArgs e)
+        protected override void OnMouseUp(MouseEventArgs e)
         {
-            base.OnMouseDown(e);
-            if (e.X > ClientSize.Width - 80 && e.Y < HeaderHeight && !Busy) GoSettings();
+            base.OnMouseUp(e);
+            if (listDownY < 0) return;
+            int dx = e.X - listDownX, dy = e.Y - listDownY;
+            int x = listDownX, y = listDownY;
+            listDownX = listDownY = -1;
+            if (screen != Screen.List) return;
+            if (Math.Abs(dy) < U(16) && Math.Abs(dx) < U(24)) ListTap(x, y);
+            else if (Math.Abs(dy) >= U(16)) ListDrag(dy);
         }
 
-        // ---- 描画 ----
-
-        private int HeaderHeight { get { return Math.Max(28, ClientSize.Height / 14); } }
-        private int SoftHeight { get { return Math.Max(40, ClientSize.Height / 8); } }
-
-        protected override void OnResize(EventArgs e)
+        private void ListTap(int x, int y)
         {
-            base.OnResize(e);
-            if (buffer != null) { buffer.Dispose(); buffer = null; }
-            fHuge = null;
+            int i = ListRowAt(x, y);
+            if (i < 0) return;
+            Log.Write("tap row " + i + (i == listSel ? " (again)" : ""));
+            if (i == listSel) { HandleKey(Keys.Enter); return; }
+            listSel = i;
             Invalidate();
         }
 
-        protected override void OnPaintBackground(PaintEventArgs e) { }   // ちらつき防止 (OnPaint で全部塗る)
-
-        protected override void OnPaint(PaintEventArgs e)
+        // 指を上へずらすと先へ、下へずらすと前へ。選んでいる行は見えている範囲に残す
+        private void ListDrag(int dy)
         {
-            int w = ClientSize.Width, h = ClientSize.Height;
-            if (w <= 0 || h <= 0) return;
-            if (buffer == null) buffer = new Bitmap(w, h);
-            using (Graphics g = Graphics.FromImage(buffer))
+            System.Collections.Generic.List<string[]> lines = ListLines();
+            int step = -(int)Math.Round((double)dy / Math.Max(1, listRowPitch));
+            if (step == 0) step = dy < 0 ? 1 : -1;
+            int top = Math.Max(0, Math.Min(listMaxTop, listTop + step));
+            Log.Write("drag list " + listTop + "->" + top);
+            if (top == listTop) return;
+            listTop = top;
+            int last = Math.Min(lines.Count, listTop + ListRowsFrom(listTop)) - 1;
+            if (listSel < listTop) { int s = FirstSelectable(listTop, 1); if (s >= 0 && s <= last) listSel = s; }
+            else if (listSel > last) { int s = FirstSelectable(last, -1); if (s >= listTop) listSel = s; }
+            Invalidate();
+        }
+
+        // 画面の右上隅を押すと終了 (確かめてから)
+        // 下の帯の「戻る」「開始」などと設定画面の 1・9 は、指で押しても下のキーと同じ動きをする (Screens.cs の Tap)
+        // 一覧の行は指でも選べる: 押した行を選び、選んでいる行をもう一度押すと ENT (呼ぶ・戻す・終了)。上下にずらすとスクロール
+        private int listDownX = -1, listDownY = -1;
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            listDownX = listDownY = -1;
+            Keys k;
+            if (TapAt(e.X, e.Y, out k))
             {
-                if (fHuge == null) MakeFonts(g, h);
-                Draw(g, w, h);
-            }
-            e.Graphics.DrawImage(buffer, 0, 0);
-        }
-
-        // 画面の高さに合わせて文字の大きさを決める (ピクセル -> ポイント)
-        private void MakeFonts(Graphics g, int h)
-        {
-            string name = Font.Name;
-            float k = 72f / g.DpiY;
-            fGiant = new Font(name, h / 7.5f * k, FontStyle.Bold);
-            fHuge = new Font(name, h / 9f * k, FontStyle.Bold);
-            fTitle = new Font(name, h / 12.5f * k, FontStyle.Bold);
-            fBig = new Font(name, h / 17f * k, FontStyle.Bold);
-            fKey = new Font(name, h / 22f * k, FontStyle.Bold);
-            fMid = new Font(name, h / 26f * k, FontStyle.Bold);
-            fLabel = new Font(name, h / 26f * k, FontStyle.Regular);
-            fSmall = new Font(name, h / 34f * k, FontStyle.Regular);
-            hGiant = LineH(g, fGiant);
-            hHuge = LineH(g, fHuge);
-            hTitle = LineH(g, fTitle);
-            hBig = LineH(g, fBig);
-            hKey = LineH(g, fKey);
-            hMid = LineH(g, fMid);
-            hSmall = LineH(g, fSmall);
-        }
-
-        private static int LineH(Graphics g, Font f) { return (int)g.MeasureString("A-0あ", f).Height; }
-
-        private void Draw(Graphics g, int w, int h)
-        {
-            Fill(g, screen == Screen.Result ? resColor : Paper, 0, 0, w, h);
-            DrawHeader(g, w);
-            int top = HeaderHeight, bot = h - SoftHeight;
-            switch (screen)
-            {
-                case Screen.Wait: DrawWait(g, w, h, top, bot); break;
-                case Screen.Lookup:
-                case Screen.Starting:
-                case Screen.Fetch:
-                case Screen.Calling: DrawBusy(g, w, top, bot); break;
-                case Screen.Confirm: DrawConfirm(g, w, h, top, bot); break;
-                case Screen.Result: DrawResult(g, w, h, top, bot); break;
-                case Screen.Call: DrawCall(g, w, h, top, bot); break;
-                case Screen.List: DrawList(g, w, h, top, bot); break;
-                case Screen.Settings: DrawSettings(g, w, h, top, bot); break;
-            }
-        }
-
-        private void DrawHeader(Graphics g, int w)
-        {
-            int hh = HeaderHeight;
-            Fill(g, Navy, 0, 0, w, hh);
-            string title;
-            if (screen == Screen.List) title = "待ち " + queue.Waiting + "組";
-            else if (screen == Screen.Settings) title = "設定";
-            else title = cfg.Booth.Length > 0 ? "ブース " + cfg.Booth : "ブース未設定";
-            using (SolidBrush b = new SolidBrush(Color.White))
-            {
-                SizeF ts = g.MeasureString(title, fKey);
-                g.DrawString(title, fKey, b, 10, (hh - ts.Height) / 2);
-                string now = Clock.Now.ToString("HH:mm");
-                SizeF ns = g.MeasureString(now, fKey);
-                g.DrawString(now, fKey, b, w - ns.Width - 10, (hh - ns.Height) / 2);
-            }
-        }
-
-        // 一番下の 3 つのソフトキー。左 = BKSP、中 = SCAN (トリガー)、右 = ENT の真上。null なら描かない。
-        // 左は灰色の札、中は札なし (文字と ▼ だけ)、右は色つきの札。改行 (\n) で 2 行にできる。
-        private void SoftKeys(Graphics g, int w, int h, string left, string mid, Color midInk,
-                              string right, Color rightBg, Color rightInk)
-        {
-            int kh = SoftHeight, slot = w / 3, pad = Math.Max(3, w / 64), y = h - kh;
-            SoftKey(g, pad, y, slot - pad * 2, kh, left, Gray, Ink, true);
-            SoftKey(g, slot + pad, y, slot - pad * 2, kh, mid, Color.Empty, midInk, false);
-            SoftKey(g, slot * 2 + pad, y, w - slot * 2 - pad * 2, kh, right, rightBg, rightInk, true);
-        }
-
-        private void SoftKey(Graphics g, int x, int y, int kw, int kh, string label, Color bg, Color ink, bool tab)
-        {
-            if (label == null) return;
-            if (tab) Round(g, bg, x, y, kw, kh + 16, Math.Max(6, kw / 10));   // 下の角は画面の外 (上だけ丸い札)
-            string[] lines = label.Split('\n');
-            Font f = fKey;
-            int lh = hKey;
-            if (lines.Length > 1 || g.MeasureString(label, fKey).Width > kw - 6) { f = fMid; lh = hMid; }
-            int tri = Math.Max(5, kh / 9);
-            int total = lh * lines.Length + tri;
-            int ty = y + (kh - total) / 2;
-            using (SolidBrush b = new SolidBrush(ink))
-            {
-                foreach (string s in lines)
-                {
-                    SizeF sz = g.MeasureString(s, f);
-                    g.DrawString(s, f, b, x + (kw - sz.Width) / 2, ty);
-                    ty += lh;
-                }
-                int cx = x + kw / 2;
-                g.FillPolygon(b, new Point[] { new Point(cx - tri, ty), new Point(cx + tri, ty), new Point(cx, ty + tri) });
-            }
-        }
-
-        private void DrawWait(Graphics g, int w, int h, int top, int bot)
-        {
-            int H = bot - top;
-            int s = Math.Min(w, H) * 34 / 100;
-            int y = top + H * 14 / 100;
-            DrawQrIcon(g, (w - s) / 2, y, s);
-            y += s + H * 5 / 100;
-            CenterFit(g, "QRを読む", fTitle, fBig, Ink, y, w);
-            y += hTitle + 8;
-            if (lastLine.Length > 0) { CenterFit(g, lastLine, fMid, fSmall, Dim, y, w); y += hMid + 2; }
-            if (device.OpenError != null) { Center(g, "スキャナーを開けません", fMid, Red, y, w); y += hMid + 2; }
-            if (cfg.ReaderKey.Length == 0) Center(g, "中継の鍵 (reader_key) がありません", fSmall, Red, y, w);
-            SoftKeys(g, w, h, "一覧", "読む", Ink, "呼出", Navy, Color.White);
-        }
-
-        // QR を読むアイコン: 四隅のかぎ括弧と、中に小さな QR
-        private static void DrawQrIcon(Graphics g, int x, int y, int s)
-        {
-            int L = s / 4, t = Math.Max(3, s / 20);
-            Fill(g, Navy, x, y, L, t); Fill(g, Navy, x, y, t, L);
-            Fill(g, Navy, x + s - L, y, L, t); Fill(g, Navy, x + s - t, y, t, L);
-            Fill(g, Navy, x, y + s - t, L, t); Fill(g, Navy, x, y + s - L, t, L);
-            Fill(g, Navy, x + s - L, y + s - t, L, t); Fill(g, Navy, x + s - t, y + s - L, t, L);
-            int m = s / 5, c = (s - m * 2) / 7, q = c * 7, ox = x + (s - q) / 2, oy = y + (s - q) / 2;
-            Finder(g, ox, oy, c);
-            Finder(g, ox + c * 4, oy, c);
-            Finder(g, ox, oy + c * 4, c);
-            int[] dots = { 4, 4, 5, 5, 6, 4, 4, 6, 6, 6, 5, 3, 3, 5 };
-            for (int i = 0; i < dots.Length; i += 2)
-                Fill(g, Navy, ox + dots[i] * c, oy + dots[i + 1] * c, c, c);
-        }
-
-        private static void Finder(Graphics g, int x, int y, int c)
-        {
-            int s = c * 3, t = Math.Max(1, c / 2);
-            Fill(g, Navy, x, y, s, s);
-            Fill(g, Paper, x + t, y + t, s - t * 2, s - t * 2);
-            Fill(g, Navy, x + c, y + c, c, c);
-        }
-
-        private void DrawBusy(Graphics g, int w, int top, int bot)
-        {
-            int H = bot - top;
-            int d = Math.Max(8, w / 22), gap = d * 2, cy = top + H * 36 / 100;
-            Color[] cols = { Navy, DotMid, DotLight };
-            for (int i = 0; i < 3; i++)
-                using (SolidBrush b = new SolidBrush(cols[(i - phase % 3 + 3) % 3]))
-                    g.FillEllipse(b, w / 2 + (i - 1) * gap - d / 2, cy, d, d);
-            string text = screen == Screen.Lookup ? "確認中" : screen == Screen.Starting ? "記録中"
-                        : screen == Screen.Calling ? "呼び出し中" : "読み込み中";
-            CenterFit(g, text, fTitle, fBig, Ink, cy + d + H * 5 / 100, w);
-            string sub = "";
-            if (screen == Screen.Starting) sub = Number + "   " + sentPeople + "名";
-            else if (screen == Screen.Calling && calling != null) sub = calling.Code;
-            Center(g, sub, fBig, Dim, cy + d + H * 5 / 100 + hTitle + 6, w);
-        }
-
-        private void DrawConfirm(Graphics g, int w, int h, int top, int bot)
-        {
-            int y = top;
-            bool warn = look.Result == ResultKind.Warn;
-            if (warn)
-            {
-                int bh = hBig + 16;
-                Fill(g, Yellow, 0, y, w, bh);
-                WarnTitle(g, Messages.Reason(look.Reason), w, y + (bh - hBig) / 2);
-                y += bh;
-            }
-            y += (bot - top) * 3 / 100;
-            CenterFit(g, look.Number, fGiant, fHuge, Ink, y, w);
-            y += hGiant;
-            y += DrawPill(g, look.Kind == "slot" && look.Slot.Length > 0 ? look.Slot + " の枠" : "順番待ち", Pill, Navy, y, w) + 6;
-
-            // 補足 (小さく): 注意の中身、子どもの人数、体験中の組が終わること
-            if (warn) { CenterFit(g, WarnDetail(), fMid, fSmall, Ink, y, w); y += hMid; }
-            string issued = "";
-            if (people != look.People && look.People >= 1) issued = "整理券は " + look.People + "名";
-            if (look.Children > 0) issued += (issued.Length > 0 ? "・" : "") + "うち子ども " + look.Children + "名";
-            if (issued.Length > 0) { Center(g, issued, fSmall, Dim, y, w); y += hSmall; }
-            if (look.Current.Length > 0 && look.Reason != "busy")
-                Center(g, "体験中の " + look.Current + " は終了になります", fSmall, Red, y, w);
-
-            // 人数欄
-            int bx = w / 20, bw = w - bx * 2, bh2 = hHuge + 12, by = bot - bh2 - (bot - top) * 4 / 100;
-            Round(g, Navy, bx, by, bw, bh2, 12);
-            Round(g, Card, bx + 3, by + 3, bw - 6, bh2 - 6, 10);
-            using (SolidBrush ink = new SolidBrush(Ink))
-            using (SolidBrush dim = new SolidBrush(Dim))
-            {
-                int ly = by + (bh2 - hBig - hSmall) / 2;
-                g.DrawString("人数", fBig, ink, bx + 16, ly);
-                g.DrawString("数字キーで変更 (1〜" + MaxPeople + ")", fSmall, dim, bx + 16, ly + hBig);
-                SizeF us = g.MeasureString("名", fKey);
-                string n = people.ToString();
-                SizeF ns = g.MeasureString(n, fHuge);
-                float ux = bx + bw - 16 - us.Width;
-                g.DrawString("名", fKey, ink, ux, by + bh2 - 10 - us.Height);
-                g.DrawString(n, fHuge, ink, ux - ns.Width, by + (bh2 - ns.Height) / 2);
-            }
-
-            if (warn) SoftKeys(g, w, h, "やめる", null, Ink, "それでも\n通す", Yellow, Ink);
-            else SoftKeys(g, w, h, "やめる", null, Ink, "開始", Green, Color.White);
-        }
-
-        // 黄色の帯: ⚠ と理由
-        private void WarnTitle(Graphics g, string text, int w, int y)
-        {
-            Font f = g.MeasureString(text, fBig).Width + hBig + 8 > w - 12 ? fMid : fBig;
-            int fh = f == fBig ? hBig : hMid;
-            SizeF ts = g.MeasureString(text, f);
-            int ic = fh * 3 / 4;
-            int x = (int)(w - (ic + 8 + ts.Width)) / 2;
-            int iy = y + (fh - ic) / 2;
-            using (SolidBrush ink = new SolidBrush(Ink))
-            using (SolidBrush yb = new SolidBrush(Yellow))
-            {
-                g.FillPolygon(ink, new Point[] { new Point(x + ic / 2, iy), new Point(x + ic, iy + ic), new Point(x, iy + ic) });
-                int bw = Math.Max(2, ic / 8);
-                g.FillRectangle(yb, x + ic / 2 - bw / 2, iy + ic * 3 / 8, bw, ic * 3 / 8);
-                g.FillRectangle(yb, x + ic / 2 - bw / 2, iy + ic * 13 / 16, bw, bw);
-                g.DrawString(text, f, ink, x + ic + 8, y);
-            }
-        }
-
-        private string WarnDetail()
-        {
-            switch (look.Reason)
-            {
-                case "early":
-                case "late": return "いま " + Clock.Now.ToString("HH:mm");
-                case "not_called": return "先に待っている組がいます";
-                case "absent": return "待ちに戻してから開始します";
-                case "busy": return look.Current + " を終了して開始します";
-            }
-            return "";
-        }
-
-        private void DrawResult(Graphics g, int w, int h, int top, int bot)
-        {
-            int H = bot - top;
-            int d = Math.Min(w, H) * 30 / 100;
-            int cx = w / 2, cy = top + H * 8 / 100;
-            using (SolidBrush wb = new SolidBrush(Color.White)) g.FillEllipse(wb, cx - d / 2, cy, d, d);
-            DrawMark(g, resMark, resColor, cx - d / 2, cy, d);
-            int y = cy + d + H * 5 / 100;
-            CenterFit(g, resTitle, resMark == Mark.Check ? fHuge : fTitle, fBig, Color.White, y, w);
-            y += (resMark == Mark.Check ? hHuge : hTitle) + 4;
-            if (resSub.Length > 0) { CenterFit(g, resSub, fBig, fMid, Color.White, y, w); y += hBig + 4; }
-            Wrap(g, resNote, fMid, Color.White, y, w, 2);
-
-            if (retry) SoftKeys(g, w, h, "やめる", null, Color.White, "再送", Color.White, Red);
-            else if (resNg) SoftKeys(g, w, h, "戻る", "次を読む", Color.White, null, Color.Empty, Color.Empty);
-        }
-
-        private void DrawMark(Graphics g, Mark m, Color c, int x, int y, int d)
-        {
-            if (m == Mark.Bang)
-            {
-                SizeF s = g.MeasureString("!", fHuge);
-                using (SolidBrush b = new SolidBrush(c)) g.DrawString("!", fHuge, b, x + (d - s.Width) / 2, y + (d - s.Height) / 2);
+                Log.Write("tap " + k);
+                HandleKey(k);
                 return;
             }
-            int pw = Math.Max(3, d / 9);
-            using (Pen p = new Pen(c, pw))
-            using (SolidBrush b = new SolidBrush(c))
+            if (screen == Screen.List && listArea.Contains(e.X, e.Y))
             {
-                if (m == Mark.Check)
-                {
-                    Point a = P(x, y, d, 27, 52), v = P(x, y, d, 43, 68), e = P(x, y, d, 74, 36);
-                    g.DrawLine(p, a.X, a.Y, v.X, v.Y);
-                    g.DrawLine(p, v.X, v.Y, e.X, e.Y);
-                    g.FillEllipse(b, v.X - pw / 2, v.Y - pw / 2, pw, pw);   // 折れ目のすき間を埋める
-                }
-                else
-                {
-                    Point a = P(x, y, d, 32, 32), z = P(x, y, d, 68, 68), q = P(x, y, d, 68, 32), r = P(x, y, d, 32, 68);
-                    g.DrawLine(p, a.X, a.Y, z.X, z.Y);
-                    g.DrawLine(p, q.X, q.Y, r.X, r.Y);
-                }
-            }
-        }
-
-        private static Point P(int x, int y, int d, int px, int py) { return new Point(x + d * px / 100, y + d * py / 100); }
-
-        private void DrawCall(Graphics g, int w, int h, int top, int bot)
-        {
-            int H = bot - top;
-            int y = top + H * 5 / 100;
-            bool any = queue.Items.Count > 0;
-            if (any)
-            {
-                QueueItem n = queue.Items[0];
-                Center(g, "次の組", fKey, Dim, y, w);
-                y += hKey + 2;
-                CenterFit(g, n.Code, fGiant, fHuge, Ink, y, w);
-                y += hGiant;
-                y += DrawPill(g, n.Where + "  " + (n.People >= 1 ? n.People + "名" : ""), Pill, Navy, y, w) + 6;
-                if (n.Called) Center(g, "呼び出し済み (ENT でもう一度)", fSmall, Red, y, w);
-            }
-            else
-            {
-                Center(g, "待っている組は", fBig, Dim, top + H * 22 / 100, w);
-                Center(g, "いません", fBig, Dim, top + H * 22 / 100 + hBig, w);
-            }
-
-            // 待ち組数と体験中の番号
-            int gap = 8, mx = w / 20, cw = (w - mx * 2 - gap) / 2, ch = hSmall + hBig + 14, cyy = bot - ch - H * 4 / 100;
-            StatCard(g, mx, cyy, cw, ch, "待ち", queue.Waiting.ToString(), "組");
-            StatCard(g, mx + cw + gap, cyy, cw, ch, "体験中", queue.Current.Length > 0 ? queue.Current : "なし", "");
-
-            SoftKeys(g, w, h, "戻る", null, Ink, any ? "呼ぶ" : null, Navy, Color.White);
-        }
-
-        private void StatCard(Graphics g, int x, int y, int cw, int ch, string label, string value, string unit)
-        {
-            Round(g, Card, x, y, cw, ch, 10);
-            using (SolidBrush dim = new SolidBrush(Dim))
-            using (SolidBrush ink = new SolidBrush(Ink))
-            {
-                SizeF ls = g.MeasureString(label, fSmall);
-                g.DrawString(label, fSmall, dim, x + (cw - ls.Width) / 2, y + 6);
-                SizeF vs = g.MeasureString(value, fBig), us = g.MeasureString(unit, fSmall);
-                float vx = x + (cw - vs.Width - us.Width) / 2, vy = y + 6 + hSmall;
-                g.DrawString(value, fBig, ink, vx, vy);
-                if (unit.Length > 0) g.DrawString(unit, fSmall, ink, vx + vs.Width, vy + hBig - hSmall - 2);
-            }
-        }
-
-        private void DrawList(Graphics g, int w, int h, int top, int bot)
-        {
-            int mx = w / 32, y = top + 6;
-            // 体験中
-            SizeF cs = g.MeasureString("体験中", fSmall);
-            int chipW = (int)cs.Width + 12, chipH = hSmall + 4;
-            Round(g, Green, mx, y + (hKey - chipH) / 2, chipW, chipH, 5);
-            using (SolidBrush wb = new SolidBrush(Color.White)) g.DrawString("体験中", fSmall, wb, mx + 6, y + (hKey - chipH) / 2 + 2);
-            using (SolidBrush ib = new SolidBrush(queue.Current.Length > 0 ? Ink : Dim))
-                g.DrawString(queue.Current.Length > 0 ? queue.Current : "なし", fKey, ib, mx + chipW + 6, y);
-            y += hKey + 6;
-
-            int hintY = bot - hSmall - 4;
-            int rowH = hBig + 12, step = rowH + 5;
-            int rows = Math.Max(1, (hintY - 4 - y + 5) / step);
-            int n = queue.Items.Count;
-            if (n == 0)
-            {
-                Center(g, "待っている組はいません", fBig, Dim, y + (hintY - y) / 3, w);
-                SoftKeys(g, w, h, "戻る", null, Ink, null, Navy, Color.White);
+                listDownX = e.X; listDownY = e.Y;   // 離したときに、押したのか、ずらしたのかを決める
                 return;
             }
-            if (sel < listTop) listTop = sel;
-            if (sel >= listTop + rows) listTop = sel - rows + 1;
-            for (int i = listTop; i < n && i < listTop + rows; i++)
-            {
-                QueueItem q = queue.Items[i];
-                bool on = i == sel;
-                Round(g, on ? Navy : Card, mx, y, w - mx * 2, rowH, 8);
-                using (SolidBrush code = new SolidBrush(on ? Color.White : Ink))
-                using (SolidBrush det = new SolidBrush(on ? Color.White : Dim))
-                {
-                    SizeF s = g.MeasureString(q.Code, fBig);
-                    g.DrawString(q.Code, fBig, code, mx + 10, y + (rowH - s.Height) / 2);
-                    SizeF ds = g.MeasureString(q.Detail, fMid);
-                    g.DrawString(q.Detail, fMid, det, mx + 10 + s.Width + 10, y + (rowH - ds.Height) / 2);
-                }
-                if (q.Called)
-                {
-                    SizeF bs = g.MeasureString("呼出済", fSmall);
-                    int bw = (int)bs.Width + 10, bh = hSmall + 6, bx = w - mx - bw - 8;
-                    Round(g, Red, bx, y + (rowH - bh) / 2, bw, bh, 5);
-                    using (SolidBrush wb = new SolidBrush(Color.White))
-                        g.DrawString("呼出済", fSmall, wb, bx + 5, y + (rowH - bh) / 2 + 3);
-                }
-                y += step;
-            }
-            string hint = "▲▼ で選ぶ" + (n > rows ? "   " + (sel + 1) + " / " + n : "");
-            Center(g, hint, fSmall, Dim, hintY, w);
-            SoftKeys(g, w, h, "戻る", null, Ink, "呼ぶ", Navy, Color.White);
+            if (e.X > ClientSize.Width - 48 && e.Y < HeaderHeight
+                && MessageBox.Show("整理券リーダーを終了しますか？", "終了", MessageBoxButtons.YesNo,
+                                   MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                Close();
         }
 
-        private void DrawSettings(Graphics g, int w, int h, int top, int bot)
-        {
-            int mx = w / 20, y = top + 6, rowH = hMid + 14;
-            string server = cfg.Server.StartsWith("http://") ? cfg.Server.Substring(7) : cfg.Server;
-            string[,] rows = {
-                { "ブース", cfg.Booth.Length > 0 ? cfg.Booth : "未設定" },
-                { "中継", server },
-                { "IP", hostIp.Length > 0 ? hostIp : "不明" },
-                { "端末", hostName.Length > 0 ? hostName : "不明" },
-                { "中継の鍵", cfg.ReaderKey.Length > 0 ? "設定済み" : "なし" },
-            };
-            using (SolidBrush dim = new SolidBrush(Dim))
-            using (SolidBrush ink = new SolidBrush(Ink))
-            {
-                for (int i = 0; i < rows.GetLength(0); i++)
-                {
-                    SizeF ls = g.MeasureString(rows[i, 0], fLabel);
-                    g.DrawString(rows[i, 0], fLabel, dim, mx, y + (rowH - ls.Height) / 2);
-                    Font vf = g.MeasureString(rows[i, 1], fMid).Width > w - mx * 2 - ls.Width - 12 ? fSmall : fMid;
-                    SizeF vs = g.MeasureString(rows[i, 1], vf);
-                    g.DrawString(rows[i, 1], vf, ink, w - mx - vs.Width, y + (rowH - vs.Height) / 2);
-                    Fill(g, Line, mx, y + rowH - 1, w - mx * 2, 1);
-                    y += rowH;
-                }
-            }
-            int bh = hBig + 16, by2 = bot - bh - (bot - top) * 3 / 100, by1 = by2 - bh - 10;
-            MenuButton(g, mx, by1, w - mx * 2, bh, "1", "ブースを変える", Navy);
-            MenuButton(g, mx, by2, w - mx * 2, bh, "9", "アプリを終了", Red);
-            SoftKeys(g, w, h, "戻る", null, Ink, null, Navy, Color.White);
-        }
-
-        private void MenuButton(Graphics g, int x, int y, int bw, int bh, string num, string text, Color c)
-        {
-            Round(g, c, x, y, bw, bh, 10);
-            Round(g, Card, x + 2, y + 2, bw - 4, bh - 4, 9);
-            int s = bh - 16;
-            Round(g, c, x + 10, y + 8, s, s, 5);
-            using (SolidBrush wb = new SolidBrush(Color.White))
-            using (SolidBrush ink = new SolidBrush(Ink))
-            {
-                SizeF ns = g.MeasureString(num, fKey);
-                g.DrawString(num, fKey, wb, x + 10 + (s - ns.Width) / 2, y + 8 + (s - ns.Height) / 2);
-                SizeF ts = g.MeasureString(text, fBig);
-                g.DrawString(text, fBig, ink, x + 10 + s + 12, y + (bh - ts.Height) / 2);
-            }
-        }
-
-        // 角の丸い札 (中央に寄せる)。高さを返す
-        private int DrawPill(Graphics g, string s, Color bg, Color ink, int y, int w)
-        {
-            SizeF sz = g.MeasureString(s, fKey);
-            int pw = (int)sz.Width + hKey * 3 / 2, ph = hKey + 8;
-            Round(g, bg, (w - pw) / 2, y, pw, ph, ph / 2);
-            using (SolidBrush b = new SolidBrush(ink)) g.DrawString(s, fKey, b, (w - sz.Width) / 2, y + (ph - sz.Height) / 2);
-            return ph;
-        }
-
-        // 角の丸い四角 (CF には GraphicsPath が無いので、四角 2 つと四隅の円で塗る)
-        private static void Round(Graphics g, Color c, int x, int y, int w, int h, int r)
-        {
-            r = Math.Min(r, Math.Min(w, h) / 2);
-            using (SolidBrush b = new SolidBrush(c))
-            {
-                if (r <= 0) { g.FillRectangle(b, x, y, w, h); return; }
-                int d = r * 2;
-                g.FillRectangle(b, x + r, y, w - d, h);
-                g.FillRectangle(b, x, y + r, w, h - d);
-                g.FillEllipse(b, x, y, d, d);
-                g.FillEllipse(b, x + w - d - 1, y, d, d);
-                g.FillEllipse(b, x, y + h - d - 1, d, d);
-                g.FillEllipse(b, x + w - d - 1, y + h - d - 1, d, d);
-            }
-        }
-
-        private static void Fill(Graphics g, Color c, int x, int y, int w, int h)
-        {
-            using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, new Rectangle(x, y, w, h));
-        }
-
-        private static void Center(Graphics g, string s, Font f, Color c, int y, int w)
-        {
-            if (string.IsNullOrEmpty(s)) return;
-            SizeF size = g.MeasureString(s, f);
-            using (SolidBrush b = new SolidBrush(c))
-                g.DrawString(s, f, b, (w - size.Width) / 2, y);
-        }
-
-        // 幅に収まらなければ小さい字で
-        private static void CenterFit(Graphics g, string s, Font f, Font small, Color c, int y, int w)
-        {
-            if (string.IsNullOrEmpty(s)) return;
-            Center(g, s, g.MeasureString(s, f).Width > w - 12 ? small : f, c, y, w);
-        }
-
-        // 幅で折り返して最大 maxLines 行 (日本語なので 1 文字ずつ測る)
-        private void Wrap(Graphics g, string s, Font f, Color c, int y, int w, int maxLines)
-        {
-            if (string.IsNullOrEmpty(s)) return;
-            int lh = (int)g.MeasureString("あ", f).Height;
-            int start = 0;
-            for (int line = 0; line < maxLines && start < s.Length; line++)
-            {
-                int end = start + 1;
-                while (end < s.Length && g.MeasureString(s.Substring(start, end - start + 1), f).Width <= w - 16) end++;
-                string part = s.Substring(start, end - start);
-                if (line == maxLines - 1 && end < s.Length) part = part.Substring(0, Math.Max(0, part.Length - 1)) + "…";
-                Center(g, part, f, c, y, w);
-                y += lh;
-                start = end;
-            }
-        }
     }
 
     // exe と同じフォルダーの ticket.log に追記する (UTF-8)。読んだ券と結果をすべて残す。
